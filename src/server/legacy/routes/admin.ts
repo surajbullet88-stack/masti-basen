@@ -117,8 +117,11 @@ router.post('/self-identity', authenticate, (req: AuthenticatedRequest, res: Res
 router.post('/users/:id/verification', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
+    if (db.isSelfTarget(req.user, id) || db.isSelfTarget(req.user, req.body)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
     const { isVerified } = req.body;
-    const result = db.updateUserVerification(id, Boolean(isVerified));
+    const result = db.updateUserVerification(id, Boolean(isVerified), req.user);
     if (!result.success) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
@@ -128,7 +131,7 @@ router.post('/users/:id/verification', authenticate, requireAdmin, (req: Authent
       data: result.user
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: 'Failed to update user verification' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err?.message || 'Failed to update user verification' });
   }
 });
 

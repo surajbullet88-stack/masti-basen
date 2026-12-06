@@ -100,7 +100,7 @@ router.post('/login', (req, res) => {
     if (!user || !user.passwordHash || !String(user.passwordHash).startsWith('$2')) {
       return res.status(401).json({
         success: false,
-        error: 'Invalid email or password. Please sign in with Firebase Auth.'
+        error: 'Invalid email or password.'
       });
     }
 
