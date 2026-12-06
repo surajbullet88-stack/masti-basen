@@ -282,7 +282,7 @@ export const requestUpiPayout = async (userId, amount, upiId, panNumber, panHold
 
 2. REELS FEED, ADAPTIVE HLS PLAYER & SIGNED MEDIA URLS:
 - Feed: GET ${currentBaseUrl}/api/videos/feed?userId=<emailOrId>&mode=for_you|following|latest
-- Adaptive Quality (4G/5G Auto-Switch): Play item.hlsMasterUrl (append ?networkType=4g|5g|2g|3g&downlinkMbps=<speed>&dataSaver=1|0) else pick from item.qualityUrls: Data Saver ON or 2G/3G (<1.5 Mbps) -> 260p/360p; 4G (1.5-8 Mbps) -> 360p/460p (260p fallback); 5G/WiFi (>=8 Mbps) -> 720p/1080p, calling seekTo(currentPos) on switch.
+- Adaptive Quality (4G/5G Auto-Switch): Play item.hlsMasterUrl (append ?networkType=4g|5g|2g|3g&downlinkMbps=<speed>&dataSaver=1|0) else pick from item.qualityUrls: Data Saver ON or 2G/3G (<1.5 Mbps) -> 260p/360p; 4G (1.5-8 Mbps) -> 260p/360p; 5G/WiFi (>=8 Mbps) -> 1080p (720p fallback), calling seekTo(currentPos) on switch.
 - Quality Picker: ONLY show options present in item.qualities / item.qualityUrls ("1080p","720p","460p","360p","260p","auto"); never serve Original if missing.
 - CRITICAL Media URLs: Pass item.hlsMasterUrl / item.videoUrl / item.qualityUrls / item.posterUrl VERBATIM (do NOT strip "?st=" query tokens—private videos use signed "?st=" URLs). If calling GET ${currentBaseUrl}/api/v1/media/stream/:id, handle both HTTP 302 redirect and JSON { success: true, external: true, streamUrl }.
 - Prefetch next reel via item.preloadHints?.nextHlsMasterUrl (skip if Data Saver ON).

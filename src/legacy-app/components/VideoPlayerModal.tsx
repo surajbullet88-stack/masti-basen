@@ -3,7 +3,7 @@ import React, { useRef, useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { MediaFile, VideoQualityLevel } from '../types.js';
 import { useToast } from './Toast.js';
-import { formatBytes, formatDate, resolveMediaUrl, api } from '../services/api.js';
+import { formatBytes, formatDate, resolveMediaUrl, api, apiUrl, toAbsoluteShareUrl } from '../services/api.js';
 import { useAuth } from '../context/AuthContext.js';
 import { CommentsDrawer } from './CommentsDrawer.js';
 import { RichCaption } from './RichCaption.js';
@@ -153,6 +153,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [hlsActiveQuality, setHlsActiveQuality] = useState<string | null>(null);
   const [hlsModeActive, setHlsModeActive] = useState<boolean>(false);
   const [hlsFallbackMp4, setHlsFallbackMp4] = useState<boolean>(false);
+  const [fallbackStage, setFallbackStage] = useState<'none' | 'auto' | 'direct'>('none');
   const [hasPlaybackStarted, setHasPlaybackStarted] = useState<boolean>(false);
   const [prebufferStatus, setPrebufferStatus] = useState<string | null>(null);
   const autoMutedByPolicyRef = useRef<boolean>(false);
@@ -228,7 +229,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const activeItem = currentMedia || media;
   const resolvedUrl = activeItem ? resolveMediaUrl(activeItem.fileUrl) : '';
-  const streamUrl = activeItem ? `/api/v1/media/stream/${activeItem.id}` : '';
+  const streamUrl = activeItem ? apiUrl(`/api/v1/media/stream/${activeItem.id}`) : '';
   const availablePersistedQualities = activeItem
     ? Object.keys(activeItem.qualityUrls || {}).filter((q) => q !== 'auto')
     : [];
@@ -239,7 +240,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     network: networkSnapshot,
   });
   const hasDirectExternalHls = Boolean(
-    activeItem?.fileUrl?.startsWith('http') && activeItem.fileUrl.toLowerCase().includes('.m3u8')
+    resolvedUrl && resolvedUrl.toLowerCase().includes('.m3u8')
   );
   const hasSavedHls = Boolean(activeItem?.hlsMasterUrl || activeItem?.hlsUrl);
 
@@ -261,20 +262,39 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   }
   const stableAutoMp4Quality = lockedAutoMp4Ref.current.quality;
 
-  const activeMp4Url = activeItem
+  const isExternalMedia = Boolean(
+    activeItem && (!activeItem.storedName || activeItem.storedName.startsWith('external_'))
+  );
+  const autoStreamCandidate = activeItem
+    ? isExternalMedia && resolvedUrl
+      ? resolvedUrl
+      : activeItem.visibility === 'private' && resolvedUrl
+      ? resolvedUrl
+      : streamUrl
+      ? `${streamUrl}?quality=auto`
+      : resolvedUrl
+    : '';
+
+  const primaryMp4Url = activeItem
     ? (() => {
         if (selectedQuality !== 'auto') {
-          return activeItem.qualityUrls?.[selectedQuality] || '';
+          const qUrl = resolveMediaUrl(activeItem.qualityUrls?.[selectedQuality]);
+          if (qUrl) return qUrl;
         }
         if (stableAutoMp4Quality !== 'auto' && activeItem.qualityUrls?.[stableAutoMp4Quality]) {
-          return activeItem.qualityUrls[stableAutoMp4Quality];
+          const qUrl = resolveMediaUrl(activeItem.qualityUrls[stableAutoMp4Quality]);
+          if (qUrl) return qUrl;
         }
-        if (activeItem.storedName?.startsWith('external_') && activeItem.fileUrl?.startsWith('http')) {
-          return activeItem.fileUrl;
-        }
-        return `${streamUrl}?quality=auto`;
+        return autoStreamCandidate;
       })()
     : '';
+
+  const activeMp4Url =
+    fallbackStage === 'direct'
+      ? resolvedUrl || autoStreamCandidate
+      : fallbackStage === 'auto'
+      ? autoStreamCandidate || resolvedUrl
+      : primaryMp4Url;
 
   const activeVideoUrl = useHlsEngine ? '' : activeMp4Url;
 
@@ -287,6 +307,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
     setShowQualityMenu(false);
     setHlsFallbackMp4(false);
+    setFallbackStage('none');
     setHlsActiveQuality(null);
     setHasPlaybackStarted(false);
     setPrebufferStatus(null);
@@ -337,11 +358,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
 
     const isDirectExternalHls = Boolean(
-      activeItem.fileUrl?.startsWith('http') &&
-        activeItem.fileUrl.toLowerCase().includes('.m3u8')
+      resolvedUrl && resolvedUrl.toLowerCase().includes('.m3u8')
     );
     const masterUrl = isDirectExternalHls
-      ? activeItem.fileUrl
+      ? resolvedUrl
       : buildHlsMasterStreamUrl(activeItem.id, { dataSaverEnabled });
     setIsLoading(true);
     setHasError(false);
@@ -369,6 +389,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         abrBandWidthFactor: 0.9,
         abrBandWidthUpFactor: 0.7,
         defaultAudioCodec: 'mp4a.40.2',
+        xhrSetup: (xhr) => {
+          if (typeof window === 'undefined' || isDirectExternalHls) return;
+          try {
+            const token = localStorage.getItem('mb_token');
+            const apiKey = localStorage.getItem('mb_api_key');
+            if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+            if (apiKey) xhr.setRequestHeader('x-api-key', apiKey);
+          } catch {
+            // ignore storage errors
+          }
+        },
       });
       hlsRef.current = hls;
       setHlsModeActive(true);
@@ -967,6 +998,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
 
     setHlsFallbackMp4(false);
+    setFallbackStage('none');
     setSelectedQuality(newQuality);
     setShowQualityMenu(false);
     setIsLoading(true);
@@ -992,6 +1024,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleRetry = () => {
     setHasError(false);
+    setFallbackStage('none');
     setIsLoading(true);
     if (videoRef.current) {
       videoRef.current.load();
@@ -1049,9 +1082,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     qualityLabel = 'SD Video';
   }
 
-  const absolutePublicUrl = typeof window !== 'undefined' 
-    ? `${window.location.origin}${resolvedUrl}` 
-    : resolvedUrl;
+  const absolutePublicUrl = toAbsoluteShareUrl(resolvedUrl);
 
   const embedHtml = `<video controls width="100%" preload="metadata" playsinline>
   <source src="${absolutePublicUrl}" type="${media.mimeType || 'video/mp4'}">
@@ -1329,6 +1360,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 if (useHlsEngine) {
                   setHlsModeActive(false);
                   setHlsFallbackMp4(true);
+                  return;
+                }
+                const currentSrc = activeMp4Url;
+                if (fallbackStage === 'none' && autoStreamCandidate && autoStreamCandidate !== currentSrc) {
+                  setFallbackStage('auto');
+                  setIsLoading(true);
+                  setHasError(false);
+                  return;
+                }
+                if (fallbackStage !== 'direct' && resolvedUrl && resolvedUrl !== currentSrc) {
+                  setFallbackStage('direct');
+                  setIsLoading(true);
+                  setHasError(false);
                   return;
                 }
                 setIsLoading(false);
@@ -1781,14 +1825,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     {activeItem.music?.title || activeItem.soundtrackTitle || `Original Audio - ${activeItem.userName || 'Creator'}`}
                   </span>
                   <span className="text-[10px] text-slate-400 font-mono truncate block">
-                    {activeItem.music?.url || activeItem.audioUrl || `${window.location.origin}/api/v1/media/stream/${activeItem.id}`}
+                    {resolveMediaUrl(activeItem.music?.url || activeItem.audioUrl) || toAbsoluteShareUrl(streamUrl)}
                   </span>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  const audioLink = activeItem.music?.url || activeItem.audioUrl || `${window.location.origin}/api/v1/media/stream/${activeItem.id}`;
+                  const audioLink = resolveMediaUrl(activeItem.music?.url || activeItem.audioUrl) || toAbsoluteShareUrl(streamUrl);
                   handleCopy(audioLink, 'Audio Track URL');
                 }}
                 className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-bold shrink-0 flex items-center gap-1.5 transition-all"
@@ -1828,7 +1872,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       ? '260p/360p capped • Low MB consumption'
                       : prebufferStatus
                       ? `Adaptive ABR • ${prebufferStatus}`
-                      : 'Auto switches 260p -> 1080p by speed'}
+                      : '4G par 260p-360p • 5G par 1080p Auto'}
                   </p>
                 </div>
                 <button
@@ -1895,7 +1939,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const masterUrl = `${window.location.origin}/api/v1/hls/${activeItem.id}/master.m3u8${dataSaverEnabled ? '?dataSaver=1' : ''}`;
+                    const masterUrl = toAbsoluteShareUrl(
+                      buildHlsMasterStreamUrl(activeItem.id, { dataSaverEnabled })
+                    );
                     handleCopy(masterUrl, 'HLS Master .m3u8 URL');
                   }}
                   className="text-purple-400 hover:text-purple-300 font-semibold flex items-center gap-1"

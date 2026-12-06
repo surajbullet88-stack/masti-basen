@@ -29,8 +29,10 @@ export const ImagePreviewModal: React.FC<ImagePreviewModalProps> = ({ media, onC
   };
 
   const resolvedUrl = resolveMediaUrl(media.fileUrl);
-  const absolutePublicUrl = typeof window !== 'undefined' 
-    ? `${window.location.origin}${resolvedUrl}` 
+  const absolutePublicUrl = /^https?:\/\//i.test(resolvedUrl)
+    ? resolvedUrl
+    : typeof window !== 'undefined'
+    ? `${window.location.origin}${resolvedUrl.startsWith('/') ? resolvedUrl : `/${resolvedUrl}`}`
     : resolvedUrl;
 
   const embedHtml = `<img src="${absolutePublicUrl}" alt="${media.originalName}" loading="lazy" />`;

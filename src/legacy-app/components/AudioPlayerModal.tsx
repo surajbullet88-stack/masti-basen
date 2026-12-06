@@ -64,8 +64,10 @@ export const AudioPlayerModal: React.FC<AudioPlayerModalProps> = ({
 
   const resolvedUrl = resolveMediaUrl(media.fileUrl);
   const resolvedPosterUrl = media.posterUrl ? resolveMediaUrl(media.posterUrl) : null;
-  const absolutePublicUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}${resolvedUrl}`
+  const absolutePublicUrl = /^https?:\/\//i.test(resolvedUrl)
+    ? resolvedUrl
+    : typeof window !== 'undefined'
+    ? `${window.location.origin}${resolvedUrl.startsWith('/') ? resolvedUrl : `/${resolvedUrl}`}`
     : resolvedUrl;
 
   const handlePlayPause = () => {
