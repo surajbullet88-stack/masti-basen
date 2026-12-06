@@ -8,7 +8,7 @@ import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
 
-// Register new user (strictly standard 'user' role, never 'admin')
+// Register endpoint: prevents open unverified account minting and email-existence enumeration
 router.post('/register', (req, res) => {
   try {
     const { name, email, password, username, phoneNumber } = req.body || {};
@@ -35,41 +35,18 @@ router.post('/register', (req, res) => {
       });
     }
 
-    const existing = db.findUserByEmail(cleanEmail);
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        error: 'An account with this email already exists.'
-      });
-    }
-
-    const newUser = db.createUser({
-      name: String(name).trim(),
-      email: cleanEmail,
+    // Check username and phoneNumber uniqueness independently without exposing email existence
+    db.assertUniqueNonEmailIdentityFields({
       username: typeof username === 'string' ? username : undefined,
       phoneNumber: typeof phoneNumber === 'string' ? phoneNumber.trim() : undefined,
-      password: String(password),
-      role: 'user'
     });
-    const token = jwt.sign(
-      { id: newUser.id, email: newUser.email, role: newUser.role },
-      getJwtSecret(),
-      { expiresIn: '365d' }
-    );
 
-    return res.status(201).json({
+    // Uniform non-enumerating response: never reveals whether the email already exists
+    // and never mints active unverified accounts or session tokens without verified email proof.
+    return res.status(202).json({
       success: true,
-      message: 'Account created successfully',
-      token,
-      user: {
-        id: newUser.id,
-        name: newUser.name,
-        username: newUser.username,
-        email: newUser.email,
-        phoneNumber: newUser.phoneNumber,
-        role: newUser.role,
-        apiKey: newUser.apiKey
-      }
+      verificationRequired: true,
+      message: 'If this email is eligible, please verify your email or sign in with Google/Firebase to continue.'
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
@@ -164,6 +141,7 @@ router.post('/google', async (req, res) => {
       firebaseUid,
       email,
       emailVerified: verified.email_verified === true,
+      authProvider: 'google',
       name: verified.name || verified.display_name || req.body?.name,
       avatarUrl: verified.picture || verified.avatar_url,
       phoneNumber: verified.phone_number
@@ -221,13 +199,14 @@ router.post('/phone', async (req, res) => {
       });
     }
 
-    const phoneEmail = (verified.email && verified.email_verified === true)
+    const verifiedPhoneEmail = (verified.email && verified.email_verified === true)
       ? verified.email
-      : `phone_${cleanPhone.replace(/\D/g, '')}@mastibash.local`;
+      : undefined;
     const user = db.createUserWithFirebase({
       firebaseUid,
-      email: phoneEmail,
-      emailVerified: Boolean(verified.email && verified.email_verified === true),
+      email: verifiedPhoneEmail,
+      emailVerified: Boolean(verifiedPhoneEmail),
+      authProvider: 'phone',
       name: req.body?.name || verified.name || `User ${cleanPhone.slice(-4)}`,
       phoneNumber: cleanPhone
     });
@@ -337,6 +316,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
         })
       : db.findOrCreateUserByEmail(cleanEmail, displayName, effectiveAvatar);
 
+    const allowCountOverride = Boolean(isAdminCaller && req.authMethod === 'apiKey');
     db.syncUserFromApp({
       userId: user.id,
       userName: displayName,
@@ -345,8 +325,8 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       email: cleanEmail,
       bio,
       socialLinks,
-      followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
-      followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+      ...(allowCountOverride && followersCount !== undefined && Number.isFinite(Number(followersCount)) ? { followersCount: Number(followersCount) } : {}),
+      ...(allowCountOverride && followingCount !== undefined && Number.isFinite(Number(followingCount)) ? { followingCount: Number(followingCount) } : {}),
     });
 
     const synced = db.getUserSyncedProfile(user.id);
@@ -400,6 +380,7 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     if (targetUser?.role === 'admin' && req.user!.id !== targetUser.id) {
       return res.status(403).json({ success: false, error: 'Cannot sync admin account with this credential.' });
     }
+    const allowCountOverride = Boolean(isAdminCaller && req.authMethod === 'apiKey');
     const synced = db.syncUserFromApp({
       userId: targetId,
       username,
@@ -408,8 +389,8 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
       email,
       bio,
       socialLinks,
-      followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
-      followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+      ...(allowCountOverride && followersCount !== undefined && Number.isFinite(Number(followersCount)) ? { followersCount: Number(followersCount) } : {}),
+      ...(allowCountOverride && followingCount !== undefined && Number.isFinite(Number(followingCount)) ? { followingCount: Number(followingCount) } : {}),
     });
     return res.json({ success: true, data: synced, user: synced.user });
   }
@@ -426,6 +407,7 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     return res.status(403).json({ success: false, error: 'Admin accounts require direct Firebase sign-in.' });
   }
 
+  const allowCountOverride = Boolean(isAdminCaller && req.authMethod === 'apiKey');
   const user = db.findOrCreateUserByEmail(cleanEmail, name, effectiveAvatar);
   const synced = db.syncUserFromApp({
     userId: user.id,
@@ -435,8 +417,8 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     email: cleanEmail,
     bio,
     socialLinks,
-    followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
-    followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
+    ...(allowCountOverride && followersCount !== undefined && Number.isFinite(Number(followersCount)) ? { followersCount: Number(followersCount) } : {}),
+    ...(allowCountOverride && followingCount !== undefined && Number.isFinite(Number(followingCount)) ? { followingCount: Number(followingCount) } : {}),
   });
   const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, getJwtSecret(), { expiresIn: '365d' });
   return res.json({

@@ -986,7 +986,8 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
       userId,
       hashtags,
       mentions,
-      visibility
+      visibility,
+      revokeLinks
     } = req.body;
 
     const updates: any = {};
@@ -999,6 +1000,9 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
         return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
       }
       updates.visibility = visibility;
+    }
+    if (revokeLinks === true) {
+      updates.revokeLinks = true;
     }
     if (posterUrl !== undefined) {
       const cleanPoster = posterUrl ? String(posterUrl).trim() : '';
@@ -1119,12 +1123,40 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
     return res.json({
       success: true,
       message: 'Media updated successfully',
-      data: updated
+      data: updated ? enrichMediaItem(updated, req) : updated
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: 'Failed to update media' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err?.message || 'Failed to update media' });
   }
 });
+
+const handleRevokeMediaLinks = (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const item = db.getMediaById(id);
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Media file not found' });
+    }
+    if (req.user!.role !== 'admin' && item.userId !== req.user!.id) {
+      return res.status(403).json({ success: false, error: 'You do not have permission to revoke links for this media file' });
+    }
+    const updated = db.revokeMediaLinks(id);
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Media file not found' });
+    }
+    return res.json({
+      success: true,
+      message: 'Previously issued private media links revoked successfully',
+      tokenVersion: (updated as any).tokenVersion,
+      data: enrichMediaItem(updated, req)
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to revoke media links' });
+  }
+};
+
+router.post('/:id/revoke-links', authenticate, handleRevokeMediaLinks);
+router.delete('/:id/links', authenticate, handleRevokeMediaLinks);
 
 // 5.1 Set Official Poster / Thumbnail for Media (Audio/Video/Image)
 router.post('/:id/poster', authenticate, posterUpload.single('poster'), (req: AuthenticatedRequest, res: Response) => {

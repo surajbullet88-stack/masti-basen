@@ -739,7 +739,7 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
       return res.status(403).json({ success: false, error: 'Permission denied. Only video owner or admin can edit.' });
     }
 
-    const { title, caption, hashtags, mentions, tags, music, soundtrackTitle, audioUrl, visibility, posterUrl, thumbnailUrl, folder } = req.body;
+    const { title, caption, hashtags, mentions, tags, music, soundtrackTitle, audioUrl, visibility, posterUrl, thumbnailUrl, folder, revokeLinks } = req.body;
     const updates: any = {};
 
     if (title !== undefined) updates.title = title;
@@ -750,6 +750,9 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
         return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
       }
       updates.visibility = visibility;
+    }
+    if (revokeLinks === true) {
+      updates.revokeLinks = true;
     }
     if (posterUrl !== undefined) {
       const cleanPoster = posterUrl ? String(posterUrl).trim() : '';
@@ -828,12 +831,67 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
     }
 
     const updated = db.updateMediaFile(req.params.id, updates);
-    return res.json({ success: true, message: 'Video updated successfully', data: updated });
+    const baseUrl = getBaseUrl(req);
+    const isPrivate = updated?.visibility === 'private';
+    const tokenVersion = Math.max(1, Number((updated as any)?.tokenVersion) || 1);
+    const signedFileUrl = updated ? signItemUrl(updated.fileUrl, isPrivate, baseUrl, tokenVersion, updated.id) : undefined;
+    return res.json({
+      success: true,
+      message: 'Video updated successfully',
+      tokenVersion,
+      data: updated
+        ? {
+            ...updated,
+            url: signedFileUrl,
+            fileUrl: signedFileUrl,
+            videoUrl: signedFileUrl,
+          }
+        : updated,
+    });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
     return res.status(status).json({ success: false, error: err.message });
   }
 });
+
+const handleRevokeVideoLinks = (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const video = db.getMediaById(req.params.id);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (req.user!.role !== 'admin' && video.userId !== req.user!.id) {
+      return res.status(403).json({ success: false, error: 'Permission denied. Only video owner or admin can revoke links.' });
+    }
+    const updated = db.revokeMediaLinks(req.params.id);
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    const baseUrl = getBaseUrl(req);
+    const isPrivate = updated.visibility === 'private';
+    const tokenVersion = Math.max(1, Number((updated as any).tokenVersion) || 1);
+    const signedFileUrl = signItemUrl(updated.fileUrl, isPrivate, baseUrl, tokenVersion, updated.id);
+    const signedPosterUrl = updated.posterUrl ? signItemUrl(updated.posterUrl, isPrivate, baseUrl, tokenVersion, updated.id) : undefined;
+    return res.json({
+      success: true,
+      message: 'Previously issued private video links revoked successfully',
+      tokenVersion,
+      data: {
+        ...updated,
+        url: signedFileUrl,
+        fileUrl: signedFileUrl,
+        videoUrl: signedFileUrl,
+        posterUrl: signedPosterUrl,
+        thumbnailUrl: signedPosterUrl || signedFileUrl,
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+router.post('/:id/revoke-links', authenticate, handleRevokeVideoLinks);
+router.delete('/:id/links', authenticate, handleRevokeVideoLinks);
 
 // DELETE /api/videos/:id - Delete video
 router.delete('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
