@@ -456,19 +456,10 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
 
 // Check whether an email already has saved MastiBase data (for deleted Firebase account recovery)
 router.post('/check-recovery', (req, res) => {
-  try {
-    const cleanEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      return res.status(400).json({ success: false, error: 'Valid email is required.' });
-    }
-    const existing = db.findUserByEmail(cleanEmail);
-    return res.json({
-      success: true,
-      existsInDb: Boolean(existing)
-    });
-  } catch {
-    return res.status(500).json({ success: false, error: 'Failed to check account recovery status.' });
-  }
+  return res.json({
+    success: true,
+    message: 'If this email has saved app data, signing in with Firebase using it will reconnect that data.'
+  });
 });
 
 // Firebase Login & Sync Endpoint (Requires verified Firebase ID Token, or authenticated admin x-api-key for non-admin sync)

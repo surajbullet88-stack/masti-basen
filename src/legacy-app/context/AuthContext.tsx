@@ -360,21 +360,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const checkRecoveryEligibility = async (email: string): Promise<boolean> => {
-    try {
-      const res = await fetch(apiUrl('/api/auth/check-recovery'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email })
-      });
-      if (!res.ok) return false;
-      const data = await parseJsonResponse(res);
-      return Boolean(data?.existsInDb);
-    } catch {
-      return false;
-    }
-  };
-
   // Sign in via Firebase Email/Password, falling back to backend /api/auth/login if Firebase Email/Password is disabled
   const login = async (email: string, password: string): Promise<AuthActionResult> => {
     const cleanEmail = email.trim().toLowerCase();
@@ -422,26 +407,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         code === 'auth/invalid-login-credentials' ||
         code === 'auth/wrong-password'
       ) {
-        const existsInDb = await checkRecoveryEligibility(cleanEmail);
-        if (existsInDb) {
-          return {
-            success: false,
-            code,
-            needsRecovery: true,
-            error: 'Agar aapka Gmail Firebase se delete ho gaya tha, toh naya password daal kar dobara register karein — aapka sara purana data aur API key recover ho jayega.'
-          };
-        }
-        if (code === 'auth/user-not-found') {
-          return {
-            success: false,
-            code,
-            error: 'Is Gmail se koi account Firebase par nahi mila. Kripya Register karein.'
-          };
-        }
         return {
           success: false,
           code,
-          error: 'Invalid email or password.'
+          error: 'Email ya password sahi nahi hai. Agar purana Masti Base data hai, to wahi email Register mein use karein; sign-in par data reconnect ho jayega.'
         };
       }
 

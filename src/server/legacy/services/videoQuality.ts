@@ -6,6 +6,7 @@ import {
   MAX_HLS_SEGMENT_BYTES,
   MAX_HLS_SEGMENTS_COUNT,
   MAX_HLS_TOTAL_BYTES,
+  validateUploadedFileBytes,
 } from './uploadSafety';
 
 export const REAL_QUALITY_LEVELS = ['260p', '360p', '460p', '720p', '1080p'] as const;
@@ -638,6 +639,10 @@ export async function saveHlsVariantAssets(
     const cleanFile = path.posix.basename(seg.filename);
     if (!isSafeHlsSegmentFilename(cleanFile)) {
       return { ok: false, status: 400, error: `Invalid segment filename: ${seg.filename}` };
+    }
+    const signatureCheck = validateUploadedFileBytes(cleanFile, seg.bytes);
+    if (!signatureCheck.ok) {
+      return { ok: false, status: 400, error: `Invalid HLS segment: ${signatureCheck.error}` };
     }
     const segKey = `${dirKey}/${cleanFile}`;
     const mime = cleanFile.endsWith('.ts')

@@ -997,12 +997,12 @@ router.get('/social/saves', authenticate, (req: AuthenticatedRequest, res: Respo
 });
 
 // POST /api/v1/videos/view & /api/videos/view - Increment video views & record initial watch telemetry
-router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/view', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const mediaId = req.body.mediaId || req.body.videoId || req.query.mediaId || req.query.videoId;
     const userId = canAdminDelegate(req)
       ? (req.body.viewerId || req.body.userId || req.headers['x-user-id'] || req.user?.id || req.query.userId)
-      : req.user?.id;
+      : req.user!.id;
 
     if (!mediaId) {
       return res.status(400).json({ success: false, error: 'mediaId is required' });
@@ -1017,7 +1017,7 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
     }
 
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(mediaId, userId, telemetry);
+    const result = db.recordMediaView(mediaId, userId, { durationSec: telemetry.durationSec });
 
     return res.json({
       success: true,
@@ -1033,7 +1033,7 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
 });
 
 // POST /api/videos/social/videos/:videoId/view - Record video view & monetize
-router.post('/social/videos/:videoId/view', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/social/videos/:videoId/view', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
     const video = db.getMediaById(videoId);
@@ -1045,9 +1045,9 @@ router.post('/social/videos/:videoId/view', optionalAuth, (req: AuthenticatedReq
     }
     const viewerId = canAdminDelegate(req)
       ? (req.body?.viewerId || req.body?.userId || req.headers['x-user-id'] || req.user?.id)
-      : req.user?.id;
+      : req.user!.id;
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(videoId, viewerId, telemetry);
+    const result = db.recordMediaView(videoId, viewerId, { durationSec: telemetry.durationSec });
     return res.json({
       success: true,
       viewsCount: result.viewsCount,
@@ -1589,16 +1589,34 @@ router.get('/social/monetization', authenticate, (req: AuthenticatedRequest, res
 
 router.post('/social/monetization/earn', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const actor = getActingUser(req);
+    const targetIdentifier = String(
+      req.body?.targetUserId ||
+      req.body?.userId ||
+      req.body?.uid ||
+      req.body?.firebaseUid ||
+      req.body?.email ||
+      (req.authMethod === 'apiKey' ? req.headers['x-user-id'] : '') ||
+      ''
+    ).trim();
+    if (!targetIdentifier) {
+      return res.status(400).json({ success: false, error: 'A target creator is required.' });
+    }
+    const targetUser = db.findUserByIdentifier(targetIdentifier);
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: 'Target creator not found.' });
+    }
+    if (targetUser.id === req.user!.id) {
+      return res.status(403).json({ success: false, error: 'Administrators cannot credit their own earnings.' });
+    }
     const amount = Number(req.body?.amount ?? req.body?.earnedAmount ?? req.body?.earnings ?? req.body?.adRevenue ?? 0);
     if (!Number.isFinite(amount) || amount <= 0) {
       return res.status(400).json({ success: false, error: 'Valid earning amount (> 0) is required' });
     }
-    const result = db.creditUserEarnings(actor.id, amount, {
+    const result = db.creditUserEarnings(targetUser.id, amount, {
       respectMonetizationStatus: req.body?.ignoreDisabled === true && req.user!.role === 'admin' ? false : true,
-      userName: req.body?.userName || actor.name,
-      email: actor.email,
-      firebaseUid: (actor as any).firebaseUid,
+      userName: req.body?.userName || targetUser.name,
+      email: targetUser.email,
+      firebaseUid: (targetUser as any).firebaseUid,
     });
     return res.json({
       success: true,

@@ -289,7 +289,7 @@ export const requestUpiPayout = async (userId, amount, upiId, panNumber, panHold
 - Bind item.profile (id, name, username, avatarUrl, isVerified, followersCount) & item.social (views, likes, comments, shares, saves, isLiked, isFollowingCreator, isBookmarked).
 
 3. VIEWS, WATCH TELEMETRY, SOCIAL & SEARCH:
-- View (credits Reel Pay earning): POST ${currentBaseUrl}/api/v1/social/view { mediaId, viewerId, durationSec } -> update UI to returned viewsCount
+- Authenticated view count: POST ${currentBaseUrl}/api/v1/social/view (Bearer user token) { mediaId, durationSec } -> server uses the signed-in user and blocks repeat earnings for the same video within 24 hours
 - Watch Telemetry (personalizes feed): POST ${currentBaseUrl}/api/v1/social/watch { mediaId, viewerId, watchTimeSec, durationSec, completionRate, replayed, skipped } (skipped: true if <2s)
 - Like: POST ${currentBaseUrl}/api/v1/social/like { mediaId, userId, userName }
 - Comments: GET ${currentBaseUrl}/api/v1/social/comments/:mediaId | POST ${currentBaseUrl}/api/v1/social/comment { mediaId, userId, userName, userAvatar, comment }

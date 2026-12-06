@@ -314,11 +314,14 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
       // 2. Deleted Firebase account detection endpoint
       const recCheckExisting = await callApp('POST', '/api/auth/check-recovery', {}, { email: CREATOR_A_EMAIL });
       expect(recCheckExisting.status).toBe(200);
-      expect(recCheckExisting.body).toEqual({ success: true, existsInDb: true });
+      expect(recCheckExisting.body).toEqual({
+        success: true,
+        message: 'If this email has saved app data, signing in with Firebase using it will reconnect that data.'
+      });
 
       const recCheckUnknown = await callApp('POST', '/api/auth/check-recovery', {}, { email: 'doesnotexist@gmail.com' });
       expect(recCheckUnknown.status).toBe(200);
-      expect(recCheckUnknown.body).toEqual({ success: true, existsInDb: false });
+      expect(recCheckUnknown.body).toEqual(recCheckExisting.body);
 
       // 3. Creator A's Gmail was deleted from Firebase Console & re-registered with a new password -> new Firebase UID!
       vi.spyOn(firebaseVerify, 'verifyFirebaseIdToken').mockResolvedValueOnce({

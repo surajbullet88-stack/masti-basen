@@ -215,15 +215,31 @@ it('rejects HLS playlists that reference segments which were not uploaded', asyn
   expect(savedNames).toEqual([]);
 });
 
+it('rejects HLS segment bytes that do not match the declared format', async () => {
+  const savedNames: string[] = [];
+  const result = await saveHlsVariantAssets(
+    { id: 'vid_hls_invalid', storedName: 'vid_hls_invalid.mp4' },
+    '360p',
+    '#EXTM3U\n#EXTINF:2.0,\nseg_0000.ts\n#EXT-X-ENDLIST',
+    [{ filename: 'seg_0000.ts', bytes: new TextEncoder().encode('<html>not a video segment</html>') }],
+    async name => { savedNames.push(name); }
+  );
+
+  expect(result).toMatchObject({ ok: false, status: 400 });
+  expect(savedNames).toEqual([]);
+});
+
 it('stores a valid HLS playlist and only its uploaded segments', async () => {
+  const initMp4 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+  const mediaSegment = new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]);
   const savedNames: string[] = [];
   const result = await saveHlsVariantAssets(
     { id: 'vid_hls_saved', storedName: 'vid_hls_saved.mp4' },
     '360p',
     '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2.0,\nseg_0000.m4s\n#EXT-X-ENDLIST',
     [
-      { filename: 'init.mp4', bytes: new Uint8Array([1]) },
-      { filename: 'seg_0000.m4s', bytes: new Uint8Array([2]) },
+      { filename: 'init.mp4', bytes: initMp4 },
+      { filename: 'seg_0000.m4s', bytes: mediaSegment },
     ],
     async name => { savedNames.push(name); },
     { format: 'cmaf' }

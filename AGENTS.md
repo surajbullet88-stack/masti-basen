@@ -17,3 +17,8 @@
 - Invoke the legacy API and uploads handlers through `createServerOnlyFn`, because TanStack route modules are also included in the client route graph and must not pull server-only code into browser bundles.
 - Keep HLS manifest and segment delivery in a dedicated server route; validate stored keys and route private assets through the upload signer so each playlist segment remains accessible.
 - Route self-profile updates must use the authenticated user ID and an explicit profile-field allowlist, never a caller-supplied target ID.
+- Treat `public.app_state` as server-only; grant access only to `service_role` because its snapshot contains private account and payout records.
+- Authenticate protected legacy API paths before hydrating `app_state`; keep anonymous access limited to explicit, sanitized public routes.
+- Keep storage signing tokens server-side and proxy byte-range responses through visibility-checked `/uploads` delivery.
+- Persist view-reward deduplication in shared app state because request isolates rehydrate between writes.
+- Validate HLS segment signatures before saving uploaded segments; extension-based MIME selection is not sufficient.

@@ -143,6 +143,20 @@ export function verifySignedUploadToken(
   return timingSafeHexEqual(sigHex.toLowerCase(), expected.toLowerCase());
 }
 
+export function verifyInternalAuthToken(rawToken: string): boolean {
+  if (!rawToken || rawToken.startsWith('mb_')) return false;
+  try {
+    const decoded = jwt.verify(rawToken, getJwtSecret()) as {
+      id?: string;
+      email?: string;
+      firebaseUid?: string;
+    };
+    return Boolean(decoded?.id || decoded?.email || decoded?.firebaseUid);
+  } catch {
+    return false;
+  }
+}
+
 export function signUploadUrlPath(
   rawUrlOrPath: string,
   isPrivate: boolean,

@@ -488,7 +488,13 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
 
       // 5 views for Creator A -> exact ₹0.50 added (100 -> 100.50, zero 15% cut)
       for (let i = 0; i < 5; i++) {
-        db.recordMediaView(vidA.id, `viewer_${i}`);
+        const viewer = db.createUser({
+          name: `Viewer ${i}`,
+          email: `viewer_${i}@example.com`,
+          password: 'viewer-password',
+          role: 'user',
+        });
+        db.recordMediaView(vidA.id, viewer.id);
       }
       const monA = db.getMonetizationData(CREATOR_A_ID);
       expect(monA.rewardViewsTarget).toBe(100);

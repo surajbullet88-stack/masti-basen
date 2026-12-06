@@ -1138,31 +1138,28 @@ router.post([
 router.post(['/monetization/earn', '/monetization/:identifier/earn'], authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const canDelegate = canAdminDelegate(req);
-    const rawIdentifier = req.params.identifier;
-    let targetId = req.user!.id;
-
-    if (canDelegate) {
-      const supplied =
-        rawIdentifier ||
-        req.body?.userId ||
-        req.body?.uid ||
-        req.body?.firebaseUid ||
-        req.body?.userEmail ||
-        req.body?.email ||
-        (req.headers['x-user-id'] as string) ||
-        req.user!.id;
-      targetId = resolveCanonicalUserId(String(supplied));
-    } else if (rawIdentifier) {
-      const resolvedParam = resolveCanonicalUserId(rawIdentifier);
-      const isSelf =
-        req.user!.id === resolvedParam ||
-        (Boolean(req.user!.firebaseUid) && req.user!.firebaseUid === rawIdentifier) ||
-        req.user!.email?.toLowerCase() === rawIdentifier.toLowerCase();
-      if (!isSelf && req.user!.role !== 'admin') {
-        return res.status(403).json({ success: false, error: 'Access denied: You can only credit earnings to your own account.' });
-      }
-      targetId = resolvedParam;
+    const rawIdentifier = String(
+      req.params.identifier ||
+      req.body?.targetUserId ||
+      req.body?.userId ||
+      req.body?.uid ||
+      req.body?.firebaseUid ||
+      req.body?.userEmail ||
+      req.body?.email ||
+      (canDelegate ? req.headers['x-user-id'] : '') ||
+      ''
+    ).trim();
+    if (!rawIdentifier) {
+      return res.status(400).json({ success: false, error: 'A target creator is required.' });
     }
+    const targetUser = db.findUserByIdentifier(rawIdentifier);
+    if (!targetUser) {
+      return res.status(404).json({ success: false, error: 'Target creator not found.' });
+    }
+    if (targetUser.id === req.user!.id) {
+      return res.status(403).json({ success: false, error: 'Administrators cannot credit their own earnings.' });
+    }
+    const targetId = targetUser.id;
 
     const amount = Number(req.body?.amount ?? req.body?.earnedAmount ?? req.body?.earnings ?? req.body?.adRevenue ?? 0);
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -1292,12 +1289,12 @@ router.post('/monetization/payout', authenticate, (req: AuthenticatedRequest, re
 });
 
 // Record video view & monetize (+ optional watch duration/completion/skip telemetry)
-router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/view', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const mediaId = req.body.mediaId || req.body.videoId || req.query.mediaId || req.query.videoId;
     const viewerId = canAdminDelegate(req)
       ? (req.body.viewerId || req.body.userId || req.headers['x-user-id'] || req.user?.id)
-      : req.user?.id;
+      : req.user!.id;
     if (!mediaId) {
       return res.status(400).json({ success: false, error: 'mediaId is required' });
     }
@@ -1310,7 +1307,7 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
     }
 
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(mediaId, viewerId, telemetry);
+    const result = db.recordMediaView(mediaId, viewerId, { durationSec: telemetry.durationSec });
     return res.json({
       success: true,
       viewsCount: result.viewsCount,

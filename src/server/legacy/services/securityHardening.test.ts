@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../app';
 import { db } from '../db';
-import { handleLegacy } from '../handler';
+import { handleLegacy, proxyStorageObject } from '../handler';
 import jwt from '../shims/jsonwebtoken';
 import { getJwtSecret } from '../middleware/auth';
 import { createRes } from '../shims/express';
@@ -365,7 +365,7 @@ describe('Full Security Hardening Verification Suite', () => {
         { id: 'vid_one', storedName: 'shared_clip.mp4' },
         '360p',
         '#EXTM3U\n#EXTINF:2.0,\nseg_0000.ts\n#EXT-X-ENDLIST',
-        [{ filename: 'seg_0000.ts', bytes: new Uint8Array([1, 2, 3]) }],
+        [{ filename: 'seg_0000.ts', bytes: new Uint8Array([0x47, 2, 3, 4]) }],
         noopSave
       );
       expect(hls1.ok && hls1.hlsEntry.playlist).toContain('vid_one');
@@ -400,8 +400,7 @@ describe('Full Security Hardening Verification Suite', () => {
 
       // Anonymous view increments view count without minting money
       const anonView = await callApp('POST', '/api/v1/social/view', {}, { mediaId: 'med_pub_a', viewerId: 'spoof_viewer' });
-      expect(anonView.status).toBe(200);
-      expect(anonView.body.earningsEarned).toBe(0);
+      expect(anonView.status).toBe(401);
       expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
 
       // Owner self-view earns 0
@@ -419,7 +418,121 @@ describe('Full Security Hardening Verification Suite', () => {
       expect(dupView2.status).toBe(200);
       expect(dupView2.body.earningsEarned).toBe(0);
       expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(501.5);
+
+      // The repeat claim remains blocked after the shared state is reloaded.
+      db.__hydrate(db.__snapshot());
+      const dupAfterReload = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
+      expect(dupAfterReload.status).toBe(200);
+      expect(dupAfterReload.body.earningsEarned).toBe(0);
+
+      // A regular viewer cannot use a caller-supplied ID to impersonate the creator.
+      const tokenC = signUserToken({ id: USER_C_ID, email: USER_C_EMAIL, role: 'user' });
+      const spoofedViewer = await callApp('POST', '/api/v1/social/view', {
+        Authorization: `Bearer ${tokenC}`,
+      }, { mediaId: 'med_pub_a', viewerId: USER_A_ID });
+      expect(spoofedViewer.status).toBe(200);
+      expect(spoofedViewer.body.earningsEarned).toBe(1.5);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(503);
     });
+  });
+
+  it('prevents account snapshot loads before authentication and makes recovery responses non-enumerable', async () => {
+    await withIsolatedDb(async () => {
+      const hydrateSpy = vi.spyOn(db, '__hydrate');
+      const requests = [
+        new Request('https://test.local/api/v1/admin/overview'),
+        new Request('https://test.local/api/v1/admin/payouts/example', { method: 'POST' }),
+        new Request('https://test.local/api/v1/videos/med_pub_a', { method: 'PUT' }),
+        new Request('https://test.local/api/v1/videos/med_pub_a', { method: 'PATCH' }),
+      ];
+      const responses = await Promise.all(requests.map((request) => handleLegacy(request)));
+      expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401]);
+
+      const headApi = await handleLegacy(new Request('https://test.local/api/v1/admin/overview', { method: 'HEAD' }));
+      const headUpload = await handleLegacy(new Request('https://test.local/uploads/private.mp4', { method: 'HEAD' }));
+      expect([headApi.status, headUpload.status]).toEqual([405, 405]);
+
+      const emailLookupSpy = vi.spyOn(db, 'findUserByEmail');
+      const recoveryResponse = await handleLegacy(new Request('https://test.local/api/auth/check-recovery', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: USER_A_EMAIL }),
+      }));
+      expect(recoveryResponse.status).toBe(200);
+      expect(await recoveryResponse.json()).toEqual({
+        success: true,
+        message: 'If this email has saved app data, signing in with Firebase using it will reconnect that data.',
+      });
+      expect(emailLookupSpy).not.toHaveBeenCalled();
+      expect(hydrateSpy).not.toHaveBeenCalled();
+      emailLookupSpy.mockRestore();
+      hydrateSpy.mockRestore();
+    });
+  });
+
+  it('credits only another explicit creator and rejects unsupported advertising settings', async () => {
+    await withIsolatedDb(async () => {
+      const adminToken = signUserToken({ id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' });
+      const adminAuth = { Authorization: `Bearer ${adminToken}` };
+      const adminBefore = db.getMonetizationData(ADMIN_ID).walletBalance;
+
+      const selfVideoCredit = await callApp('POST', '/api/v1/videos/social/monetization/earn', adminAuth, {
+        amount: 25,
+        targetUserId: ADMIN_ID,
+      });
+      const selfSocialCredit = await callApp('POST', '/api/v1/social/monetization/earn', adminAuth, {
+        amount: 25,
+        targetUserId: ADMIN_ID,
+      });
+      expect([selfVideoCredit.status, selfSocialCredit.status]).toEqual([403, 403]);
+      expect(db.getMonetizationData(ADMIN_ID).walletBalance).toBe(adminBefore);
+
+      const otherCreatorCredit = await callApp('POST', '/api/v1/videos/social/monetization/earn', adminAuth, {
+        amount: 20,
+        targetUserId: USER_A_ID,
+      });
+      expect(otherCreatorCredit.status).toBe(200);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(520);
+
+      const originalConfig = { ...db.getAdMobConfig() };
+      const unknownSettings = await callApp('POST', '/api/videos/admob', adminAuth, {
+        unsupportedSetting: true,
+      });
+      const unknownAliasSettings = await callApp('POST', '/api/admob', adminAuth, {
+        unsupportedSetting: true,
+      });
+      expect([unknownSettings.status, unknownAliasSettings.status]).toEqual([400, 400]);
+      expect(db.getAdMobConfig()).toEqual(originalConfig);
+    });
+  });
+
+  it('streams storage bytes through the app without returning signed storage links', async () => {
+    let forwardedRange = '';
+    const fetcher: typeof fetch = async (_input, init) => {
+      forwardedRange = new Headers(init?.headers).get('range') || '';
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 206,
+        headers: {
+          'Content-Length': '3',
+          'Content-Range': 'bytes 0-2/9',
+          'Location': 'https://storage.example/private-signed-link',
+        },
+      });
+    };
+    const response = await proxyStorageObject(
+      new Request('https://app.example/uploads/clip.mp4', { headers: { Range: 'bytes=0-2' } }),
+      'https://storage.example/object/sign/uploads/clip.mp4?token=internal',
+      'https://storage.example',
+      'video/mp4',
+      fetcher,
+    );
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get('Location')).toBeNull();
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(response.headers.get('Content-Range')).toBe('bytes 0-2/9');
+    expect(forwardedRange).toBe('bytes=0-2');
+    expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toEqual([1, 2, 3]);
   });
 
   it('eliminates static admin key, dead legacy social router, and enforces call participant authorization on /call/status', async () => {
@@ -718,7 +831,9 @@ describe('Full Security Hardening Verification Suite', () => {
 
       try {
         const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+        const tokenB = signUserToken({ id: USER_B_ID, email: USER_B_EMAIL, role: 'user' });
         const authA = { Authorization: `Bearer ${tokenA}` };
+        const authB = { Authorization: `Bearer ${tokenB}` };
 
         // Issue signed URL at tokenVersion 1
         const detail1 = await callApp('GET', '/api/videos/med_priv_a', authA);
@@ -739,8 +854,18 @@ describe('Full Security Hardening Verification Suite', () => {
         const signedUrlV3: string = detail2.body.data.videoUrl;
         expect((await handleLegacy(new Request(signedUrlV3))).status).toBe(200);
 
+        const transferred = db.updateMediaFile('med_priv_a', { userId: USER_B_ID });
+        expect(transferred?.tokenVersion).toBe(4);
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+        expect((await handleLegacy(new Request(signedUrlV3))).status).toBe(403);
+
+        const detailForNewOwner = await callApp('GET', '/api/videos/med_priv_a', authB);
+        expect(detailForNewOwner.status).toBe(200);
+        const newOwnerUrl: string = detailForNewOwner.body.data.videoUrl;
+        expect((await handleLegacy(new Request(newOwnerUrl))).status).toBe(200);
+
         // Delete media -> physical files are deleted from disk and old/new signed links return 404
-        const delRes = await callApp('DELETE', '/api/v1/media/med_priv_a', authA);
+        const delRes = await callApp('DELETE', '/api/v1/media/med_priv_a', authB);
         expect(delRes.status).toBe(200);
         fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
 
@@ -748,7 +873,7 @@ describe('Full Security Hardening Verification Suite', () => {
         expect(fs.existsSync(qualFile)).toBe(false);
         expect(fs.existsSync(segFile)).toBe(false);
         expect(fs.existsSync(m3u8File)).toBe(false);
-        expect((await handleLegacy(new Request(signedUrlV3))).status).toBe(404);
+        expect((await handleLegacy(new Request(newOwnerUrl))).status).toBe(404);
       } finally {
         for (const f of [privFile, qualFile, segFile, m3u8File]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);

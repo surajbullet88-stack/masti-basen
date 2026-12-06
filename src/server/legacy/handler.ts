@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import app from "./app";
 import { db } from "./db";
-import { resolveUserFromAuth, verifySignedUploadToken } from "./middleware/auth";
+import { resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
 import { createRes } from "./shims/express";
 import {
   getSafeServeMimeType,
@@ -20,6 +20,7 @@ import {
   scheduleServerAutoQuality,
   type ServerStorageBridge,
 } from "./services/serverAutoQuality";
+import { verifyFirebaseIdToken } from "./services/firebaseVerify";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -128,10 +129,161 @@ function resolveMediaForStorageKey(safeKey: string): {
   return { found: false, isPrivate: true, mediaId: "", tokenVersion: 1 };
 }
 
+function canonicalApiPath(pathname: string): string {
+  return pathname.replace(/^\/api\/v1(?=\/|$)/, "/api");
+}
+
+function isPublicLegacyRequest(method: string, pathname: string): boolean {
+  const path = canonicalApiPath(pathname);
+  if (method === "GET") {
+    return [
+      /^\/api\/?$/,
+      /^\/api\/(?:health|status|discovery|admob)$/,
+      /^\/api\/videos(?:\/(?:feed|for-you|admob|[^/]+))?$/,
+      /^\/api\/videos\/social\/(?:videos\/[^/]+\/comments|live\/[^/]+)$/,
+      /^\/api\/media(?:\/(?:search|stream\/[^/]+|[^/]+))?$/,
+      /^\/api\/search$/,
+      /^\/api\/hls\/[^/]+\/(?:master\.m3u8|[^/]+\/index\.m3u8|[^/]+\/segment\/[^/]+)$/,
+      /^\/api\/social\/(?:like|likes|comment|comments|share)\/[^/]+$/,
+      /^\/api\/social\/monetization\/(?:config|stats\/config)$/,
+    ].some((route) => route.test(path));
+  }
+
+  if (method === "POST") {
+    return [
+      /^\/api\/auth\/(?:register|login|google|phone|email-sync|check-recovery|firebase-login|firebase-sync)$/,
+      /^\/api\/social\/(?:watch|share|shares)$/,
+      /^\/api\/videos\/(?:watch|social\/videos\/[^/]+\/(?:watch|share))$/,
+    ].some((route) => route.test(path));
+  }
+
+  return false;
+}
+
+async function hasValidRequestCredential(
+  request: Request,
+  url: URL,
+  supabaseAdmin: any,
+  useSupabase: boolean
+): Promise<boolean> {
+  const bearer = request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || "";
+  const apiKeyCandidates = new Set<string>();
+  const headerKey = request.headers.get("x-api-key")?.trim();
+  if (headerKey) apiKeyCandidates.add(headerKey);
+  const queryKey = url.searchParams.get("apiKey")?.trim();
+  const snakeQueryKey = url.searchParams.get("api_key")?.trim();
+  if (queryKey) apiKeyCandidates.add(queryKey);
+  if (snakeQueryKey) apiKeyCandidates.add(snakeQueryKey);
+  if (bearer.startsWith("mb_")) apiKeyCandidates.add(bearer);
+
+  for (const candidate of apiKeyCandidates) {
+    if (useSupabase && supabaseAdmin) {
+      try {
+        const { data, error } = await supabaseAdmin.rpc("verify_legacy_api_key", { candidate });
+        if (!error && data === true) return true;
+      } catch {
+        // Do not hydrate the full account snapshot if the key check is unavailable.
+      }
+    } else if (db.findUserByApiKey(candidate)) {
+      return true;
+    }
+  }
+
+  if (!bearer || bearer.startsWith("mb_")) return false;
+  if (verifyInternalAuthToken(bearer)) return true;
+  try {
+    await verifyFirebaseIdToken(bearer);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function proxyStorageObject(
+  request: Request,
+  signedUrl: string,
+  expectedStorageOrigin: string,
+  contentType: string,
+  fetcher: typeof fetch = fetch
+): Promise<Response> {
+  const notFound = () => Response.json(
+    { success: false, error: "Media file not found" },
+    { status: 404, headers: { ...CORS, ...UPLOAD_SECURITY_HEADERS, "Cache-Control": "private, no-store" } }
+  );
+
+  try {
+    const target = new URL(signedUrl);
+    const expectedOrigin = new URL(expectedStorageOrigin).origin;
+    if (target.protocol !== "https:" || target.origin !== expectedOrigin) {
+      return Response.json(
+        { success: false, error: "Media file not found" },
+        { status: 404, headers: { ...CORS, ...UPLOAD_SECURITY_HEADERS, "Cache-Control": "private, no-store" } }
+      );
+    }
+
+    const upstreamHeaders = new Headers();
+    const range = request.headers.get("range");
+    if (range && /^bytes=(?:\d+-\d*|-\d+)$/.test(range)) {
+      upstreamHeaders.set("Range", range);
+    }
+    const upstream = await fetcher(target.href, {
+      method: "GET",
+      headers: upstreamHeaders,
+      redirect: "follow",
+    });
+    if (upstream.status === 404) return notFound();
+    if (upstream.status === 416) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          ...CORS,
+          ...UPLOAD_SECURITY_HEADERS,
+          "Accept-Ranges": "bytes",
+          "Content-Range": upstream.headers.get("content-range") || "bytes */*",
+          "Cache-Control": "private, no-store",
+        },
+      });
+    }
+    if (!upstream.ok && upstream.status !== 206) return notFound();
+
+    const responseHeaders = new Headers({
+      ...CORS,
+      ...UPLOAD_SECURITY_HEADERS,
+      "Content-Type": contentType,
+      "Cache-Control": "private, no-store",
+      "Accept-Ranges": upstream.headers.get("accept-ranges") || "bytes",
+    });
+    for (const name of ["content-length", "content-range", "etag", "last-modified"]) {
+      const value = upstream.headers.get(name);
+      if (value) responseHeaders.set(name, value);
+    }
+    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+  } catch {
+    return notFound();
+  }
+}
+
 export async function handleLegacy(request: Request): Promise<Response> {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
   const url = new URL(request.url);
+  const apiPath = canonicalApiPath(url.pathname);
+  if (request.method === "HEAD" && (apiPath === "/api" || apiPath.startsWith("/api/") || url.pathname.startsWith("/uploads/"))) {
+    return Response.json(
+      { success: false, error: "HEAD requests are not supported for this resource." },
+      { status: 405, headers: { ...CORS, Allow: "GET, POST, PUT, PATCH, DELETE, OPTIONS", "Cache-Control": "no-store" } }
+    );
+  }
+  if (request.method === "POST" && apiPath === "/api/auth/check-recovery") {
+    return Response.json(
+      {
+        success: true,
+        message: "If this email has saved app data, signing in with Firebase using it will reconnect that data.",
+      },
+      { headers: { ...CORS, "Cache-Control": "no-store" } }
+    );
+  }
+
   const useSupabase = hasSupabaseAdminEnv();
 
   let bucket: any = null;
@@ -140,6 +292,17 @@ export async function handleLegacy(request: Request): Promise<Response> {
     const mod = await import("@/integrations/supabase/client.server");
     supabaseAdmin = mod.supabaseAdmin;
     bucket = supabaseAdmin.storage.from("uploads");
+  }
+
+  const isApiRequest = apiPath === "/api" || apiPath.startsWith("/api/");
+  if (isApiRequest && !isPublicLegacyRequest(request.method, url.pathname)) {
+    const hasValidCredential = await hasValidRequestCredential(request, url, supabaseAdmin, useSupabase);
+    if (!hasValidCredential) {
+      return Response.json(
+        { success: false, error: "Authentication required." },
+        { status: 401, headers: { ...CORS, "Cache-Control": "no-store" } }
+      );
+    }
   }
 
   const loadDbState = async (): Promise<boolean> => {
@@ -225,31 +388,14 @@ export async function handleLegacy(request: Request): Promise<Response> {
       }
     }
 
-    const cacheControl = isPrivate ? "private, no-store" : "public, max-age=86400";
+    const cacheControl = "private, no-store";
 
     if (useSupabase && bucket) {
-      const { data, error } = await bucket.createSignedUrl(safeKey, isPrivate ? 60 * 15 : 60 * 60 * 24 * 7);
+      const { data, error } = await bucket.createSignedUrl(safeKey, 60);
       if (error || !data?.signedUrl) {
         return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
       }
-      try {
-        const signedOrigin = new URL(data.signedUrl).origin;
-        const expectedOrigin = new URL(process.env["SUPABASE_URL"] || "").origin;
-        if (!data.signedUrl.startsWith("https://") || signedOrigin !== expectedOrigin) {
-          return Response.json({ success: false, error: "Unsafe storage redirect blocked" }, { status: 403, headers: CORS });
-        }
-      } catch {
-        return Response.json({ success: false, error: "Invalid storage redirect URL" }, { status: 403, headers: CORS });
-      }
-      return new Response(null, {
-        status: 302,
-        headers: {
-          ...CORS,
-          ...UPLOAD_SECURITY_HEADERS,
-          Location: data.signedUrl,
-          "Cache-Control": isPrivate ? "private, no-store" : "public, max-age=3600",
-        },
-      });
+      return proxyStorageObject(request, data.signedUrl, process.env["SUPABASE_URL"] || "", mimeType);
     }
 
     const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, safeKey);

@@ -809,7 +809,7 @@ export const api = {
 
   recordView: async (
     mediaId: string,
-    viewerId?: string,
+    _viewerId?: string,
     telemetry?: {
       watchTimeSec?: number;
       durationSec?: number;
@@ -825,7 +825,7 @@ export const api = {
         'Content-Type': 'application/json',
         ...getAuthHeaders()
       },
-      body: JSON.stringify({ mediaId, viewerId, ...(telemetry || {}) })
+      body: JSON.stringify({ mediaId, ...(telemetry || {}) })
     });
     return parseSafeJson(res);
   },

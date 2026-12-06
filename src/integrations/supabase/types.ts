@@ -16,17 +16,18 @@ export type Database = {
     Tables: {
       app_state: {
         Row: {
-          data: Json
+          data: NonNullable<Json>
           id: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          data?: Json
+          data?: NonNullable<Json>
           id: number
           updated_at?: string
         }
         Update: {
-          data?: Json
+          data?: NonNullable<Json>
           id?: number
           updated_at?: string
         }
@@ -37,7 +38,7 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      verify_legacy_api_key: { Args: { candidate: string }; Returns: boolean }
     }
     Enums: {
       [_ in never]: never
