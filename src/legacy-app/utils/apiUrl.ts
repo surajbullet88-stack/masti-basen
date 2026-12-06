@@ -21,6 +21,17 @@ const isStaleOrDeadHost = (url: string): boolean => {
   );
 };
 
+const isLoopbackHost = (hostname: string): boolean => {
+  const clean = (hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '0.0.0.0' ||
+    clean === '::1' ||
+    clean.endsWith('.localhost')
+  );
+};
+
 export const getApiBaseUrl = (): string => {
   if (typeof window !== 'undefined') {
     const custom = localStorage.getItem('mb_custom_server_url')?.trim();
@@ -51,7 +62,7 @@ export const getEffectiveApiBaseUrl = (): string => {
   if (typeof window !== 'undefined') {
     return window.location.origin;
   }
-  return 'http://localhost:3000';
+  return PUBLIC_SERVER_URL;
 };
 
 export const setCustomServerUrl = (url: string) => {
@@ -67,6 +78,48 @@ export const apiUrl = (path: string): string => {
   const base = getApiBaseUrl();
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   return base ? `${base}${cleanPath}` : cleanPath;
+};
+
+export const normalizeClientMediaUrl = (url?: string): string => {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) {
+    return apiUrl(trimmed);
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const relPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const isSameBrowserOrigin =
+      typeof window !== 'undefined' && parsed.origin === window.location.origin;
+
+    if (
+      isLoopbackHost(parsed.hostname) ||
+      isStaleOrDeadHost(trimmed) ||
+      isSameBrowserOrigin ||
+      parsed.pathname.startsWith('/uploads/')
+    ) {
+      return apiUrl(relPath);
+    }
+  } catch {
+    if (trimmed.includes('/uploads/')) {
+      return apiUrl(trimmed.substring(trimmed.indexOf('/uploads/')));
+    }
+  }
+
+  return trimmed;
+};
+
+export const toAbsoluteShareUrl = (url?: string): string => {
+  const resolved = normalizeClientMediaUrl(url);
+  if (!resolved) return '';
+  if (/^https?:\/\//i.test(resolved)) return resolved;
+  const origin =
+    typeof window !== 'undefined' && !isLoopbackHost(window.location.hostname)
+      ? window.location.origin
+      : getApiBaseUrl() || PUBLIC_SERVER_URL;
+  return `${origin}${resolved.startsWith('/') ? resolved : `/${resolved}`}`;
 };
 
 export const fetchWithOriginFallback = async (

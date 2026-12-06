@@ -1,5 +1,5 @@
 import type { MediaFile, VideoQualityLevel } from '../types';
-import { apiUrl } from '../utils/apiUrl';
+import { apiUrl, normalizeClientMediaUrl } from '../utils/apiUrl';
 
 export type NetworkTier = 'slow' | 'normal' | 'fast';
 
@@ -140,12 +140,11 @@ export function readBrowserNetworkSnapshot(
 }
 
 /**
- * Selects the optimal playback quality following the 7 network rules:
+ * Selects the optimal playback quality following network rules:
  * - Data Saver ON (priority over both 4G & 5G): strictly 260p (240p) - 360p
  * - 2G/3G / Slow (< 1.5 Mbps): 260p (240p) - 360p
- * - 4G Network (1.5 - 8.0 Mbps): strictly 360p - 460p (480p)
- * - 5G Network (>= 8.0 Mbps & healthy buffer): 720p - 1080p Full HD
- *   (requires >= 14 Mbps & >= 4s buffer & 0 stalls for 1080p; weak 5G downgrades automatically)
+ * - 4G Network (1.5 - 8.0 Mbps): strictly 260p - 360p
+ * - 5G Network (>= 8.0 Mbps & healthy buffer >= 2s): 1080p Full HD (falls back to 720p only if unavailable/degraded)
  */
 export function selectAdaptiveQuality(params: {
   availableQualities: string[];
@@ -189,7 +188,7 @@ export function selectAdaptiveQuality(params: {
   const stalls = network.stallCount ?? 0;
   const rtt = network.rttMs ?? 75;
 
-  // Rule 5: Re-evaluate effective tier using real speed + buffer health so weak 5G never forces 1080p
+  // Re-evaluate effective tier using real speed + buffer health so weak 5G never forces 1080p
   const effectiveTier = network.tier === 'fast'
     ? classifyNetworkTier(network.downlinkMbps, network.effectiveType, {
         rttMs: rtt,
@@ -204,13 +203,13 @@ export function selectAdaptiveQuality(params: {
       ? ['260p', '360p', '460p', '720p', '1080p']
       : ['360p', '260p', '460p', '720p', '1080p'];
   } else if (effectiveTier === 'normal') {
-    // Rule 1: 4G network strictly operates between 360p and 460p (480p)
-    targetPreference = network.downlinkMbps >= 2.8 && bufferSec >= 2.0
-      ? ['460p', '360p', '260p', '720p', '1080p']
-      : ['360p', '460p', '260p', '720p', '1080p'];
+    // 4G network strictly operates between 260p and 360p
+    targetPreference = (network.downlinkMbps >= 3.0 && bufferSec >= 1.0) || network.downlinkMbps >= 10.0
+      ? ['360p', '260p', '460p', '720p', '1080p']
+      : ['260p', '360p', '460p', '720p', '1080p'];
   } else {
-    // Rule 2 & 5: 5G network (720p-1080p), 1080p only when throughput >= 14 Mbps and buffer healthy >= 4s
-    const canFullHd = network.downlinkMbps >= 14.0 && bufferSec >= 4.0 && stalls === 0;
+    // 5G network targets 1080p Full HD directly when healthy
+    const canFullHd = network.downlinkMbps >= 8.0 && bufferSec >= 2.0 && stalls < 2;
     targetPreference = canFullHd
       ? ['1080p', '720p', '460p', '360p', '260p']
       : ['720p', '460p', '1080p', '360p', '260p'];
@@ -224,7 +223,7 @@ export function selectAdaptiveQuality(params: {
 
 /**
  * Returns the maximum allowed HLS level index for hls.autoLevelCapping
- * so live 4G <-> 5G switching and Data Saver cap HLS ABR seamlessly without restarting playback.
+ * so live 4G (260p-360p) <-> 5G (1080p) switching and Data Saver cap HLS ABR seamlessly without restarting playback.
  */
 export function computeHlsAutoLevelCapIndex(
   levels: Array<{ height?: number }>,
@@ -237,12 +236,10 @@ export function computeHlsAutoLevelCapIndex(
   const { dataSaverEnabled, network } = params;
 
   let maxAllowedHeight = 1080;
-  if (dataSaverEnabled || network.tier === 'slow') {
-    maxAllowedHeight = 360;
-  } else if (network.tier === 'normal') {
-    maxAllowedHeight = 480; // 4G cap: 360p-480p (460p)
+  if (dataSaverEnabled || network.tier === 'slow' || network.tier === 'normal') {
+    maxAllowedHeight = 360; // 4G, 2G/3G & Data Saver strictly 260p-360p
   } else {
-    const canFullHd = network.downlinkMbps >= 14.0 && network.bufferHealthSec >= 4.0 && network.stallCount === 0;
+    const canFullHd = network.downlinkMbps >= 8.0 && network.bufferHealthSec >= 2.0 && network.stallCount < 2;
     maxAllowedHeight = canFullHd ? 1080 : 720;
   }
 
@@ -314,7 +311,9 @@ export async function prebufferNextVideo(
     const directExternalHls = Boolean(
       nextItem.fileUrl?.startsWith('http') && nextItem.fileUrl.toLowerCase().includes('.m3u8')
     );
-    const masterUrl = nextItem.hlsMasterUrl || nextItem.hlsUrl || (directExternalHls ? nextItem.fileUrl : '');
+    const masterUrl = normalizeClientMediaUrl(
+      nextItem.hlsMasterUrl || nextItem.hlsUrl || (directExternalHls ? nextItem.fileUrl : '')
+    );
     if (masterUrl) {
       const masterRes = await fetch(masterUrl, signalInit);
       if (masterRes.ok) {
@@ -324,7 +323,7 @@ export async function prebufferNextVideo(
           .map(l => l.trim())
           .filter(l => l && !l.startsWith('#'));
 
-        const targetVariant = variantLines[variantLines.length - 1];
+        const targetVariant = normalizeClientMediaUrl(variantLines[variantLines.length - 1]);
         if (targetVariant) {
           // Prefer the lowest saved variant so pre-buffering stays small.
           const variantRes = await fetch(targetVariant, signalInit);
@@ -335,7 +334,7 @@ export async function prebufferNextVideo(
               .map(l => l.trim())
               .filter(l => l && !l.startsWith('#'));
 
-            const firstSeg = segLines[0];
+            const firstSeg = normalizeClientMediaUrl(segLines[0]);
             if (firstSeg) {
               const firstSegRes = await fetch(firstSeg, signalInit);
               if (firstSegRes.ok) {
@@ -352,11 +351,12 @@ export async function prebufferNextVideo(
   }
 
   try {
-    const fallbackUrl =
+    const fallbackUrl = normalizeClientMediaUrl(
       nextItem.qualityUrls?.['360p'] ||
       nextItem.qualityUrls?.['460p'] ||
       nextItem.qualityUrls?.['auto'] ||
-      nextItem.fileUrl;
+      nextItem.fileUrl
+    );
     if (fallbackUrl) {
       const res = await fetch(fallbackUrl, {
         headers: { Range: 'bytes=0-524287' },

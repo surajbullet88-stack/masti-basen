@@ -24,7 +24,7 @@ describe('adaptiveStreaming helpers', () => {
     expect(classifyNetworkTier(15.0, '5g', { bufferHealthSec: 4.5, rttMs: 40 })).toBe('fast');
   });
 
-  it('enforces 4G (360p-460p), 5G (720p-1080p), Weak 5G fallback, and Data Saver ON override', () => {
+  it('enforces 4G (260p-360p), 5G (1080p), Weak 5G fallback, and Data Saver ON override', () => {
     const allQualities = ['260p', '360p', '460p', '720p', '1080p'];
 
     // Slow 2G/3G -> 260p
@@ -37,7 +37,17 @@ describe('adaptiveStreaming helpers', () => {
       })
     ).toBe('260p');
 
-    // 4G Network (4.5 Mbps) -> capped strictly between 360p and 460p (480p)
+    // Congested 4G (< 3 Mbps) -> 260p
+    expect(
+      selectAdaptiveQuality({
+        availableQualities: allQualities,
+        selectedQuality: 'auto',
+        dataSaverEnabled: false,
+        network: { downlinkMbps: 2.0, effectiveType: '4g', tier: 'normal', bufferHealthSec: 4 },
+      })
+    ).toBe('260p');
+
+    // 4G Network (4.5 Mbps) -> capped strictly between 260p and 360p
     expect(
       selectAdaptiveQuality({
         availableQualities: allQualities,
@@ -45,9 +55,9 @@ describe('adaptiveStreaming helpers', () => {
         dataSaverEnabled: false,
         network: { downlinkMbps: 4.5, effectiveType: '4g', tier: 'normal', bufferHealthSec: 4 },
       })
-    ).toBe('460p');
+    ).toBe('360p');
 
-    // Moderate 5G (10 Mbps) -> 720p HD (does not force 1080p)
+    // Healthy 5G (10 Mbps & >= 2s buffer) -> 1080p Full HD
     expect(
       selectAdaptiveQuality({
         availableQualities: allQualities,
@@ -55,7 +65,7 @@ describe('adaptiveStreaming helpers', () => {
         dataSaverEnabled: false,
         network: { downlinkMbps: 10.0, effectiveType: '5g', tier: 'fast', bufferHealthSec: 3.0 },
       })
-    ).toBe('720p');
+    ).toBe('1080p');
 
     // Strong 5G (18 Mbps & >= 4s buffer & 0 stalls) -> 1080p Full HD
     expect(
@@ -67,7 +77,17 @@ describe('adaptiveStreaming helpers', () => {
       })
     ).toBe('1080p');
 
-    // Weak 5G by speed (5 Mbps, healthy buffer) -> downgrades to 460p instead of forcing 1080p
+    // 5G when source only has up to 720p -> falls back gracefully to 720p
+    expect(
+      selectAdaptiveQuality({
+        availableQualities: ['260p', '360p', '460p', '720p'],
+        selectedQuality: 'auto',
+        dataSaverEnabled: false,
+        network: { downlinkMbps: 15.0, effectiveType: '5g', tier: 'fast', bufferHealthSec: 4.0, stallCount: 0 },
+      })
+    ).toBe('720p');
+
+    // Weak 5G by speed (5 Mbps, healthy buffer) -> downgrades to 360p instead of forcing 1080p
     expect(
       selectAdaptiveQuality({
         availableQualities: allQualities,
@@ -75,7 +95,7 @@ describe('adaptiveStreaming helpers', () => {
         dataSaverEnabled: false,
         network: { downlinkMbps: 5.0, effectiveType: '5g', tier: 'fast', bufferHealthSec: 3.5, stallCount: 0 },
       })
-    ).toBe('460p');
+    ).toBe('360p');
 
     // Weak 5G by buffer health (18 Mbps but buffer < 2s) -> drops to 360p to recover buffer fast
     expect(
@@ -123,25 +143,25 @@ describe('adaptiveStreaming helpers', () => {
         network: { tier: 'fast', downlinkMbps: 20, bufferHealthSec: 6, stallCount: 0 },
       })
     ).toBe(1);
-    // 4G -> cap at index 2 (460p / 480p max)
+    // 4G -> cap at index 1 (360p max, strictly 260p-360p)
     expect(
       computeHlsAutoLevelCapIndex(levels, {
         dataSaverEnabled: false,
         network: { tier: 'normal', downlinkMbps: 5, bufferHealthSec: 4, stallCount: 0 },
       })
-    ).toBe(2);
-    // Moderate 5G -> cap at index 3 (720p)
+    ).toBe(1);
+    // Degraded 5G (stalls >= 2 or low buffer) -> cap at index 3 (720p)
+    expect(
+      computeHlsAutoLevelCapIndex(levels, {
+        dataSaverEnabled: false,
+        network: { tier: 'fast', downlinkMbps: 11, bufferHealthSec: 1.5, stallCount: 2 },
+      })
+    ).toBe(3);
+    // Healthy 5G -> uncapped (-1, allows 1080p)
     expect(
       computeHlsAutoLevelCapIndex(levels, {
         dataSaverEnabled: false,
         network: { tier: 'fast', downlinkMbps: 11, bufferHealthSec: 4, stallCount: 0 },
-      })
-    ).toBe(3);
-    // Strong 5G -> uncapped (-1, allows 1080p)
-    expect(
-      computeHlsAutoLevelCapIndex(levels, {
-        dataSaverEnabled: false,
-        network: { tier: 'fast', downlinkMbps: 18, bufferHealthSec: 5, stallCount: 0 },
       })
     ).toBe(-1);
   });
