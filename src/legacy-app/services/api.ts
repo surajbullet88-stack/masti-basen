@@ -1,8 +1,8 @@
 // @ts-nocheck
 import { MediaFile, ApiKey, MediaType } from '../types.js';
-import { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL } from '../utils/apiUrl.js';
+import { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, normalizeClientMediaUrl, toAbsoluteShareUrl, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL } from '../utils/apiUrl.js';
 
-export { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL };
+export { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, normalizeClientMediaUrl, toAbsoluteShareUrl, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL };
 
 let activeTokenRefreshPromise: Promise<string | null> | null = null;
 
@@ -1164,14 +1164,6 @@ export const formatDuration = (seconds?: number): string => {
 };
 
 export const resolveMediaUrl = (url?: string): string => {
-  if (!url) return '';
-  // If url contains /uploads/, always route through relative path for rock-solid iframe & https streaming
-  if (url.includes('/uploads/')) {
-    const idx = url.indexOf('/uploads/');
-    const rel = url.substring(idx);
-    const base = getApiBaseUrl();
-    return base ? `${base}${rel}` : rel;
-  }
-  return url;
+  return normalizeClientMediaUrl(url);
 };
 
