@@ -1034,4 +1034,40 @@ describe('Full Security Hardening Verification Suite', () => {
       expect(bigSegRes.status).toBe(413);
     });
   });
+
+  it('emits relative streaming, quality, and HLS URLs instead of http://localhost when called via localhost', async () => {
+    await withIsolatedDb(async () => {
+      const legacyMedia = db.getMediaById('med_pub_a') as any;
+      legacyMedia.fileUrl = 'http://localhost:3000/uploads/pub_a_dance_test.mp4';
+      legacyMedia.posterUrl = 'http://localhost/uploads/pub_a_poster.jpg';
+      legacyMedia.qualityFiles = {
+        '360p': 'qualities/pub_a_360p.mp4',
+        '720p': 'qualities/pub_a_720p.mp4',
+        '1080p': 'qualities/pub_a_1080p.mp4',
+      };
+      legacyMedia.hlsFiles = {
+        '360p': { playlist: 'hls/med_pub_a/360p/index.m3u8', segments: ['hls/med_pub_a/360p/seg_0000.ts'] },
+      };
+
+      const mediaRes = await handleLegacy(new Request('http://localhost:3000/api/v1/media/med_pub_a'));
+      const mediaJson = await mediaRes.json();
+      expect(mediaRes.status).toBe(200);
+      expect(mediaJson.data.fileUrl).toBe('/uploads/pub_a_dance_test.mp4');
+      expect(mediaJson.data.posterUrl).toBe('/uploads/pub_a_poster.jpg');
+      expect(mediaJson.data.qualityUrls['360p']).toBe('/api/v1/media/stream/med_pub_a?quality=360p');
+      expect(mediaJson.data.qualityUrls['720p']).toBe('/api/v1/media/stream/med_pub_a?quality=720p');
+      expect(mediaJson.data.qualityUrls['1080p']).toBe('/api/v1/media/stream/med_pub_a?quality=1080p');
+      expect(mediaJson.data.hlsMasterUrl).toBe('/api/v1/hls/med_pub_a/master.m3u8');
+      expect(JSON.stringify(mediaJson.data)).not.toContain('localhost');
+
+      const feedRes = await handleLegacy(new Request('http://localhost/api/videos/feed'));
+      const feedJson = await feedRes.json();
+      expect(feedRes.status).toBe(200);
+      const feedVideo = (feedJson.videos || feedJson.data || []).find((v: any) => v.id === 'med_pub_a');
+      expect(feedVideo).toBeTruthy();
+      expect(feedVideo.videoUrl).toBe('/uploads/pub_a_dance_test.mp4');
+      expect(feedVideo.qualityUrls['720p']).toBe('/api/v1/media/stream/med_pub_a?quality=720p');
+      expect(JSON.stringify(feedVideo)).not.toContain('localhost');
+    });
+  });
 });

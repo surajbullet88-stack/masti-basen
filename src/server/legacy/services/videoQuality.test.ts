@@ -11,6 +11,8 @@ import {
   normalizeStorageKey,
   saveHlsVariantAssets,
 } from './videoQuality';
+import { getTrustedBaseUrl, normalizeMediaBaseUrl } from '../middleware/auth';
+import { normalizeClientMediaUrl, toAbsoluteShareUrl } from '@/legacy-app/utils/apiUrl';
 
 it('advertises only saved separate quality files', () => {
   const result = buildQualityOptions('video', '', 1920, 1080, {
@@ -95,28 +97,51 @@ it('builds HLS master.m3u8 from persisted qualities and enforces dataSaver & max
   expect(max720Manifest).toContain('/720p/index.m3u8');
   expect(max720Manifest).not.toContain('/1080p/index.m3u8');
 
-  // 4G Network -> capped to 360p-460p (480p max)
+  // 4G Network -> capped strictly to 260p-360p
   const fourGManifest = buildMasterM3u8({
     item: sampleItem,
     baseUrl: 'https://masti.example',
     networkType: '4g',
     downlinkMbps: 5.0,
   });
-  expect(fourGManifest).toContain('/460p/index.m3u8');
+  expect(fourGManifest).toContain('/260p/index.m3u8');
   expect(fourGManifest).toContain('/360p/index.m3u8');
+  expect(fourGManifest).not.toContain('/460p/index.m3u8');
   expect(fourGManifest).not.toContain('/720p/index.m3u8');
   expect(fourGManifest).not.toContain('/1080p/index.m3u8');
 
-  // Weak 5G (slow throughput / poor buffer) -> caps at 720p instead of forcing 1080p
+  // Healthy 5G -> includes 1080p Full HD
+  const fiveGManifest = buildMasterM3u8({
+    item: sampleItem,
+    baseUrl: 'https://masti.example',
+    networkType: '5g',
+    downlinkMbps: 10.0,
+    bufferHealthSec: 3.0,
+  });
+  expect(fiveGManifest).toContain('/1080p/index.m3u8');
+
+  // Weak 5G (slow throughput) -> caps at 360p instead of forcing 1080p
   const weak5gManifest = buildMasterM3u8({
     item: sampleItem,
     baseUrl: 'https://masti.example',
     networkType: '5g',
     downlinkMbps: 6.0,
+    bufferHealthSec: 3.0,
+  });
+  expect(weak5gManifest).toContain('/360p/index.m3u8');
+  expect(weak5gManifest).not.toContain('/720p/index.m3u8');
+  expect(weak5gManifest).not.toContain('/1080p/index.m3u8');
+
+  // Low-buffer 5G -> caps at 720p instead of forcing 1080p
+  const lowBuffer5gManifest = buildMasterM3u8({
+    item: sampleItem,
+    baseUrl: 'https://masti.example',
+    networkType: '5g',
+    downlinkMbps: 15.0,
     bufferHealthSec: 1.5,
   });
-  expect(weak5gManifest).toContain('/720p/index.m3u8');
-  expect(weak5gManifest).not.toContain('/1080p/index.m3u8');
+  expect(lowBuffer5gManifest).toContain('/720p/index.m3u8');
+  expect(lowBuffer5gManifest).not.toContain('/1080p/index.m3u8');
 });
 
 it('falls back cleanly to original HD HLS playlist when variants are pending', () => {
@@ -253,4 +278,51 @@ it('stores a valid HLS playlist and only its uploaded segments', async () => {
     'hls/vid_hls_saved/360p/seg_0000.m4s',
   ]);
   expect(savedNames).toHaveLength(3);
+});
+
+it('never emits localhost in getTrustedBaseUrl, normalizeMediaBaseUrl, or buildAdaptiveStreamMeta', () => {
+  expect(getTrustedBaseUrl({ headers: { host: 'localhost:3000', 'x-forwarded-proto': 'http' } })).toBe('');
+  expect(getTrustedBaseUrl({ headers: { host: '127.0.0.1:3000', 'x-forwarded-proto': 'http' } })).toBe('');
+  expect(getTrustedBaseUrl({ headers: { host: 'localhost', 'x-forwarded-host': 'evil.attacker' } })).toBe('');
+  expect(
+    getTrustedBaseUrl({ headers: { host: 'masti-basen.lovable.app', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.attacker' } })
+  ).toBe('https://masti-basen.lovable.app');
+
+  expect(normalizeMediaBaseUrl('http://localhost/uploads/video_20261205_225730.mp4', '')).toBe('/uploads/video_20261205_225730.mp4');
+  expect(normalizeMediaBaseUrl('http://127.0.0.1:3000/api/v1/media/stream/v1?quality=720p', 'https://masti-basen.lovable.app')).toBe(
+    'https://masti-basen.lovable.app/api/v1/media/stream/v1?quality=720p'
+  );
+  expect(normalizeMediaBaseUrl('https://cdn.example.com/clip.mp4', '')).toBe('https://cdn.example.com/clip.mp4');
+
+  const localStoredMeta = buildAdaptiveStreamMeta(
+    {
+      id: 'v_local',
+      fileUrl: 'http://localhost/uploads/video_20261205_225730.mp4',
+      qualityFiles: { '360p': 'q/360.mp4', '720p': 'q/720.mp4', '1080p': 'q/1080.mp4' },
+      hlsFiles: { '360p': { playlist: 'hls/v_local/360p/index.m3u8', segments: ['hls/v_local/360p/seg_0000.ts'] } },
+    },
+    ''
+  );
+  expect(localStoredMeta.dataSaverUrl).toBe('/api/v1/media/stream/v_local?quality=360p');
+  expect(localStoredMeta.hlsMasterUrl).toBe('/api/v1/hls/v_local/master.m3u8');
+  expect(JSON.stringify(localStoredMeta)).not.toContain('localhost');
+});
+
+it('normalizes client quality, HLS, and upload URLs without localhost while preserving external CDN URLs', () => {
+  expect(normalizeClientMediaUrl('http://localhost/api/v1/media/stream/vid_1?quality=720p')).toBe(
+    '/api/v1/media/stream/vid_1?quality=720p'
+  );
+  expect(normalizeClientMediaUrl('http://localhost:3000/api/v1/hls/vid_1/master.m3u8')).toBe(
+    '/api/v1/hls/vid_1/master.m3u8'
+  );
+  expect(normalizeClientMediaUrl('http://127.0.0.1:3000/uploads/sample.mp4')).toBe('/uploads/sample.mp4');
+  expect(normalizeClientMediaUrl('https://masti-basen.lovable.app/api/v1/media/stream/vid_1?quality=1080p')).toBe(
+    'https://masti-basen.lovable.app/api/v1/media/stream/vid_1?quality=1080p'
+  );
+  expect(normalizeClientMediaUrl('https://cdn.example.com/public-video.mp4')).toBe(
+    'https://cdn.example.com/public-video.mp4'
+  );
+  expect(toAbsoluteShareUrl('http://localhost/api/v1/media/stream/vid_1')).toBe(
+    'https://masti-basen.lovable.app/api/v1/media/stream/vid_1'
+  );
 });

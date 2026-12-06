@@ -571,5 +571,101 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
       expect(txB1.accountKey).not.toBe(txA1.accountKey);
     });
   });
+
+  it('blocks admin self-targeting, self-enrichment, and withdrawal self-approval while allowing admin actions on other creators', async () => {
+    await withIsolatedDb(async () => {
+      const adminToken = signUserToken({ id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' });
+      const adminAuth = { Authorization: `Bearer ${adminToken}` };
+      const tokenA = signUserToken({ id: CREATOR_A_ID, email: CREATOR_A_EMAIL, role: 'user' });
+      const authA = { Authorization: `Bearer ${tokenA}` };
+      const tokenB = signUserToken({ id: CREATOR_B_ID, email: CREATOR_B_EMAIL, role: 'user' });
+      const authB = { Authorization: `Bearer ${tokenB}` };
+
+      const expectedErr = 'Admins cannot modify, credit, bonus, or approve payouts for their own account';
+
+      // All 5 social monetization control/toggle aliases must return 403 for admin self-targeting (by ID or email)
+      const selfControlRoutes = [
+        `/api/social/monetization/control/${ADMIN_ID}`,
+        `/api/social/monetization/toggle/${ADMIN_EMAIL}`,
+        `/api/social/monetization/${ADMIN_ID}/toggle`,
+        `/api/social/user/${ADMIN_EMAIL}/monetization`,
+        `/api/social/user/${ADMIN_ID}/monetize-toggle`,
+        `/api/admin/users/${ADMIN_ID}/monetization`,
+        `/api/admin/users/${ADMIN_EMAIL}/monetization`,
+      ];
+      for (const route of selfControlRoutes) {
+        const res = await callApp('POST', route, adminAuth, { walletBalance: 999999, isEnabled: true });
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe(expectedErr);
+      }
+
+      // Admin bulk update explicitly targeting self must return 403; applyToAll excludes admin
+      const bulkSelf = await callApp('POST', '/api/admin/users/bulk-monetization', adminAuth, {
+        userIds: [CREATOR_A_ID, ADMIN_ID],
+        rewardViewsTarget: 500,
+        rewardAmount: 2,
+      });
+      expect(bulkSelf.status).toBe(403);
+      expect(bulkSelf.body.error).toBe(expectedErr);
+
+      const bulkAll = await callApp('POST', '/api/admin/users/bulk-monetization', adminAuth, {
+        applyToAll: true,
+        rewardViewsTarget: 1000,
+        rewardAmount: 1,
+      });
+      expect(bulkAll.status).toBe(200);
+      expect(bulkAll.body.users.some((u: any) => u.id === ADMIN_ID)).toBe(false);
+
+      // Admin self-credit via earn routes must return 403
+      for (const earnRoute of [
+        '/api/social/monetization/earn',
+        `/api/social/monetization/${ADMIN_EMAIL}/earn`,
+        '/api/videos/social/monetization/earn',
+      ]) {
+        const earnRes = await callApp('POST', earnRoute, adminAuth, {
+          targetUserId: ADMIN_ID,
+          amount: 500,
+        });
+        expect(earnRes.status).toBe(403);
+        expect(earnRes.body.error).toBe(expectedErr);
+      }
+
+      // Admin withdrawal self-approval ('completed' and 'approved') must return 403
+      for (const status of ['completed', 'approved']) {
+        const selfPayoutRes = await callApp('POST', '/api/admin/payouts/pay_admin_1/status', adminAuth, {
+          status,
+          transactionRef: 'SELF_UTR',
+        });
+        expect(selfPayoutRes.status).toBe(403);
+        expect(selfPayoutRes.body.error).toBe(expectedErr);
+      }
+
+      // Admin CAN still customize rates, credit earnings, and approve payouts for OTHER creators
+      const otherRate = await callApp('POST', `/api/social/monetization/control/${CREATOR_A_ID}`, adminAuth, {
+        rewardViewsTarget: 1000,
+        rewardAmount: 2.5,
+      });
+      expect(otherRate.status).toBe(200);
+      expect(otherRate.body.data.rewardAmount).toBe(2.5);
+
+      const otherPayout = await callApp('POST', '/api/admin/payouts/pay_a_1/status', adminAuth, {
+        status: 'completed',
+        transactionRef: 'UTR_OTHER_OK',
+      });
+      expect(otherPayout.status).toBe(200);
+
+      // Private video streaming & detail access enforces 401 unauthenticated, 403 non-owner, 200/302 owner
+      expect((await callApp('GET', '/api/v1/media/med_b_private')).status).toBe(401);
+      expect((await callApp('GET', '/api/v1/media/stream/med_b_private')).status).toBe(401);
+      expect((await callApp('GET', '/api/videos/med_b_private')).status).toBe(401);
+
+      expect((await callApp('GET', '/api/v1/media/med_b_private', authA)).status).toBe(403);
+      expect((await callApp('GET', '/api/v1/media/stream/med_b_private', authA)).status).toBe(403);
+      expect((await callApp('GET', '/api/videos/med_b_private', authA)).status).toBe(403);
+
+      expect((await callApp('GET', '/api/v1/media/med_b_private', authB)).status).toBe(200);
+    });
+  });
 });
+
 

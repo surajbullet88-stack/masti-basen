@@ -84,10 +84,10 @@ export const QUALITY_PRESETS: QualityPreset[] = [
 export const ADAPTIVE_TIERS = {
   dataSaver: { maxHeight: 360, qualities: ['260p', '360p'] },
   slow: { maxMbps: 1.5, qualities: ['260p', '360p'] },
-  normal: { minMbps: 1.5, maxMbps: 8.0, qualities: ['360p', '460p'] },
-  fourG: { minMbps: 1.5, maxMbps: 8.0, qualities: ['360p', '460p'] },
-  fast: { minMbps: 8.0, fullHdMinMbps: 14.0, minBufferSec: 4.0, qualities: ['720p', '1080p'] },
-  fiveG: { minMbps: 8.0, fullHdMinMbps: 14.0, minBufferSec: 4.0, qualities: ['720p', '1080p'] },
+  normal: { minMbps: 1.5, maxMbps: 8.0, qualities: ['260p', '360p'] },
+  fourG: { minMbps: 1.5, maxMbps: 8.0, qualities: ['260p', '360p'] },
+  fast: { minMbps: 8.0, fullHdMinMbps: 8.0, minBufferSec: 2.0, qualities: ['1080p', '720p'] },
+  fiveG: { minMbps: 8.0, fullHdMinMbps: 8.0, minBufferSec: 2.0, qualities: ['1080p', '720p'] },
 };
 
 const SAFE_SEGMENT_NAME_RE = /^[a-zA-Z0-9._-]+$/;
@@ -176,6 +176,17 @@ export function buildAdaptiveStreamMeta(item: Partial<MediaFile>, baseUrl: strin
   const dataSaverMasterUrl = hasStoredHls ? `${baseUrl}/api/v1/hls/${item.id}/master.m3u8?dataSaver=1` : undefined;
 
   let originalUrl = item.fileUrl || '';
+  try {
+    if (/^https?:\/\//i.test(originalUrl)) {
+      const parsedOrig = new URL(originalUrl);
+      const h = parsedOrig.hostname.toLowerCase();
+      if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === '::1' || h.endsWith('.localhost')) {
+        originalUrl = `${parsedOrig.pathname}${parsedOrig.search}${parsedOrig.hash}`;
+      }
+    }
+  } catch {
+    // keep raw
+  }
   if (originalUrl.startsWith('/') && baseUrl) {
     originalUrl = `${baseUrl}${originalUrl}`;
   }
@@ -198,8 +209,8 @@ export function buildAdaptiveStreamMeta(item: Partial<MediaFile>, baseUrl: strin
       tiers: ADAPTIVE_TIERS,
       networkRules: {
         dataSaver: { minQuality: '260p', maxQuality: '360p', overridesAllNetworks: true },
-        '4g': { minQuality: '360p', maxQuality: '460p' },
-        '5g': { minQuality: '720p', maxQuality: '1080p', weak5gFallback: '460p', requireHealthyBufferSec: 4.0 },
+        '4g': { minQuality: '260p', maxQuality: '360p' },
+        '5g': { minQuality: '1080p', maxQuality: '1080p', weak5gFallback: '360p', requireHealthyBufferSec: 2.0 },
       },
       storageCompatible: ['supabase', 'local'],
       expoSdk: 54,
@@ -253,11 +264,11 @@ export function buildMasterM3u8(params: {
     if (net === '2g' || net === '3g' || net === 'slow-2g' || net === 'slow') {
       derivedCapHeight = 360;
     } else if (net === '4g' || net === 'normal') {
-      derivedCapHeight = 460;
+      derivedCapHeight = 360;
     } else if (net === '5g' || net === 'wifi' || net === 'fast') {
-      if (weakBuffer || weakSpeed) {
-        derivedCapHeight = 720;
-      } else if (typeof bufferHealthSec === 'number' && bufferHealthSec < 4.0) {
+      if (weakSpeed) {
+        derivedCapHeight = 360;
+      } else if (weakBuffer) {
         derivedCapHeight = 720;
       }
     }

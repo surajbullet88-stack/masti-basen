@@ -525,4 +525,135 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(monB.walletBalance).toBe(50);
     });
   });
+
+  it('rejects self-views, early skips (<1.5s), duplicate 24h views, and admin beneficiaries in creator challenges', async () => {
+    await withIsolatedDb(async () => {
+      const now = Date.now();
+      const startDate = new Date(now - 3 * 86_400_000).toISOString().slice(0, 10);
+      const expiryDate = new Date(now + 7 * 86_400_000).toISOString().slice(0, 10);
+      const expectedErr = 'Admins cannot modify, credit, bonus, or approve payouts for their own account';
+
+      // 1. Admin cannot create a single-target challenge for themselves
+      const selfChallengeRes = await invoke('POST', '/api/v1/challenges', {
+        headers: { authorization: `Bearer ${adminBearer()}` },
+        body: {
+          challengeName: 'Admin Self Bonus',
+          targetMode: 'single',
+          targetUserId: ADMIN_ID,
+          originalVideosTarget: 1,
+          viewsPerVideoTarget: 1,
+          totalViewsTarget: 1,
+          bonusAmount: 1000,
+          startDate,
+          startTime: '00:00',
+          expiryDate,
+          expiryTime: '23:59',
+          status: 'active',
+        },
+      });
+      expect(selfChallengeRes.status).toBe(403);
+      expect(selfChallengeRes.body.error).toBe(expectedErr);
+
+      // 2. Create an active all-users challenge for non-admin creators
+      const createRes = await invoke('POST', '/api/v1/challenges', {
+        headers: { authorization: `Bearer ${adminBearer()}` },
+        body: {
+          challengeName: 'Genuine Views Challenge',
+          targetMode: 'all',
+          originalVideosTarget: 1,
+          viewsPerVideoTarget: 2,
+          totalViewsTarget: 2,
+          bonusAmount: 250,
+          startDate,
+          startTime: '00:00',
+          expiryDate,
+          expiryTime: '23:59',
+          status: 'active',
+        },
+      });
+      expect(createRes.status).toBe(201);
+      const challengeId = createRes.body.challenge.id;
+
+      // Admin cannot be a beneficiary or verify self
+      const adminVerifyRes = await invoke('POST', `/api/v1/challenges/${challengeId}/verify`, {
+        headers: { authorization: `Bearer ${adminBearer()}` },
+      });
+      expect(adminVerifyRes.status).toBe(403);
+      expect(adminVerifyRes.body.error).toBe(expectedErr);
+
+      const vidA = db.addMediaFile({
+        userId: CREATOR_A_ID,
+        userEmail: CREATOR_A_EMAIL,
+        userName: 'Creator A',
+        originalName: 'challenge_reel.mp4',
+        storedName: 'challenge_reel.mp4',
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        fileSize: 4096,
+        fileUrl: '/uploads/challenge_reel.mp4',
+        tags: ['challenge'],
+        folder: 'Creator_A',
+        isOriginal: true,
+      });
+
+      const tokenA = creatorBearer(CREATOR_A_ID, CREATOR_A_EMAIL);
+      const tokenB = creatorBearer(CREATOR_B_ID, CREATOR_B_EMAIL);
+
+      // Self-view by Creator A -> rejected for challenge progress
+      await invoke('POST', '/api/videos/view', {
+        headers: { authorization: `Bearer ${tokenA}` },
+        body: { mediaId: vidA.id, watchTimeSec: 8 },
+      });
+
+      // Early skip by Creator B (< 1.5s) via /api/social/view -> discarded completely
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, skipped: true, watchTimeSec: 1.1 },
+      });
+
+      // Valid view #1 by Creator B
+      await invoke('POST', '/api/videos/view', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 5 },
+      });
+
+      // Duplicate view by same Creator B within 24 hours -> deduplicated (still only 1 valid challenge view)
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 6 },
+      });
+
+      const midProgress = await invoke('GET', '/api/v1/challenges/my', {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(midProgress.status).toBe(200);
+      expect(midProgress.body.challenges[0].progress.totalValidViews).toBe(1);
+      expect(midProgress.body.challenges[0].progress.bonusCredited).toBe(false);
+      expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(100);
+
+      // Backdate Creator B's first challenge event by >24h and simulate another view after 24h -> now 2 valid views!
+      const snap = db.__snapshot();
+      const firstEv = snap.challenge_view_events.find((e: any) => e.mediaId === vidA.id && e.viewerId === CREATOR_B_ID);
+      expect(firstEv).toBeTruthy();
+      if (firstEv) {
+        firstEv.viewedAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+      }
+      db.__hydrate(snap);
+
+      await invoke('POST', '/api/videos/view', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 4 },
+      });
+
+      const finalProgress = await invoke('GET', '/api/v1/challenges/my', {
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(finalProgress.status).toBe(200);
+      expect(finalProgress.body.challenges[0].progress.totalValidViews).toBe(2);
+      expect(finalProgress.body.challenges[0].progress.bonusCredited).toBe(true);
+      expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(350);
+      expect(db.getMonetizationData(ADMIN_ID).walletBalance).toBe(5000);
+    });
+  });
 });
+
