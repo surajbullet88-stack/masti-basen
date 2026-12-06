@@ -897,7 +897,16 @@ class Database {
   }
 
   // Update Blue Tick / Verification Badge for a single user
-  updateUserVerification(identifier: string, isVerified: boolean): { user?: User; success: boolean } {
+  updateUserVerification(
+    identifier: string,
+    isVerified: boolean,
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string; role?: string }
+  ): { user?: User; success: boolean } {
+    if (actingAdmin && this.isSelfTarget(actingAdmin, identifier)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
+    }
     const cleanId = String(identifier || '').trim().toLowerCase();
     const user = this.data.users.find(
       u => u.id.toLowerCase() === cleanId || 
@@ -907,6 +916,11 @@ class Database {
 
     if (!user) {
       return { success: false };
+    }
+    if (actingAdmin && this.isSelfTarget(actingAdmin, user)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
     }
 
     user.isVerified = Boolean(isVerified);
