@@ -640,6 +640,20 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
         expect(selfPayoutRes.body.error).toBe(expectedErr);
       }
 
+      // Admin self-verification (blue tick) must return 403, while verifying other creators succeeds
+      for (const selfTarget of [ADMIN_ID, ADMIN_EMAIL]) {
+        const selfVerifyRes = await callApp('POST', `/api/admin/users/${selfTarget}/verification`, adminAuth, {
+          isVerified: true,
+        });
+        expect(selfVerifyRes.status).toBe(403);
+        expect(selfVerifyRes.body.error).toBe(expectedErr);
+      }
+      const otherVerifyRes = await callApp('POST', `/api/admin/users/${CREATOR_B_ID}/verification`, adminAuth, {
+        isVerified: true,
+      });
+      expect(otherVerifyRes.status).toBe(200);
+      expect(otherVerifyRes.body.data.isVerified).toBe(true);
+
       // Admin CAN still customize rates, credit earnings, and approve payouts for OTHER creators
       const otherRate = await callApp('POST', `/api/social/monetization/control/${CREATOR_A_ID}`, adminAuth, {
         rewardViewsTarget: 1000,
