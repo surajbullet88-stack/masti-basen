@@ -4,7 +4,15 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import app from "./app";
 import { db } from "./db";
+import { resolveUserFromAuth, verifySignedUploadToken } from "./middleware/auth";
 import { createRes } from "./shims/express";
+import {
+  getSafeServeMimeType,
+  isSupportedServeKey,
+  MAX_UPLOAD_FILE_BYTES,
+  normalizeUploadedMime,
+  resolveContainedPath,
+} from "./services/uploadSafety";
 import { normalizeStorageKey, parseByteRange } from "./services/videoQuality";
 import {
   schedulePendingVideosSweep,
@@ -17,6 +25,11 @@ const CORS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key, x-user-id, x-user-name, X-Requested-With, Range, Accept, Cache-Control",
   "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+};
+
+const UPLOAD_SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy": "sandbox",
 };
 
 const LOCAL_UPLOADS_DIR = "/tmp/mastibase-uploads";
@@ -34,26 +47,6 @@ function hasSupabaseAdminEnv(): boolean {
   return Boolean(process.env["SUPABASE_URL"] && process.env["SUPABASE_SERVICE_ROLE_KEY"]);
 }
 
-function getMimeType(filename: string): string {
-  const ext = path.extname(filename).toLowerCase();
-  if (ext === ".mp4" || ext === ".m4v") return "video/mp4";
-  if (ext === ".webm") return "video/webm";
-  if (ext === ".mov") return "video/quicktime";
-  if (ext === ".mkv") return "video/x-matroska";
-  if (ext === ".m3u8") return "application/vnd.apple.mpegurl";
-  if (ext === ".ts") return "video/mp2t";
-  if (ext === ".m4s") return "video/iso.segment";
-  if (ext === ".aac") return "audio/aac";
-  if (ext === ".mp3") return "audio/mpeg";
-  if (ext === ".wav") return "audio/wav";
-  if (ext === ".ogg" || ext === ".oga") return "audio/ogg";
-  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
-  if (ext === ".png") return "image/png";
-  if (ext === ".webp") return "image/webp";
-  if (ext === ".gif") return "image/gif";
-  return "application/octet-stream";
-}
-
 function persistLocalStateFile() {
   try {
     const tmpFile = `${LOCAL_STATE_FILE}.tmp.${Date.now()}`;
@@ -62,6 +55,51 @@ function persistLocalStateFile() {
   } catch (err) {
     console.error("[MastiBase] Failed to persist local state:", err);
   }
+}
+
+function isMediaPrivateForKey(safeKey: string): { isPrivate: boolean; ownerId?: string } {
+  const encodedKey = safeKey.split("/").map(encodeURIComponent).join("/");
+  const suffixPlain = `/uploads/${safeKey}`;
+  const suffixEncoded = `/uploads/${encodedKey}`;
+
+  const matchesUrl = (raw?: string) => {
+    if (!raw || typeof raw !== "string") return false;
+    const withoutQuery = (raw.split("?")[0] ?? "").split("#")[0] ?? "";
+    return withoutQuery.endsWith(suffixPlain) || withoutQuery.endsWith(suffixEncoded);
+  };
+
+  for (const media of db.getAllMedia()) {
+    let referencesKey =
+      media.storedName === safeKey ||
+      matchesUrl(media.fileUrl) ||
+      matchesUrl(media.videoUrl) ||
+      matchesUrl(media.posterUrl) ||
+      matchesUrl(media.thumbnailUrl);
+
+    if (!referencesKey && media.qualityFiles) {
+      referencesKey = Object.values(media.qualityFiles).some((v) => v === safeKey);
+    }
+
+    if (!referencesKey && media.hlsFiles) {
+      for (const entry of Object.values(media.hlsFiles)) {
+        if (!entry) continue;
+        if (
+          entry.playlist === safeKey ||
+          entry.initSegment === safeKey ||
+          (Array.isArray(entry.segments) && entry.segments.includes(safeKey))
+        ) {
+          referencesKey = true;
+          break;
+        }
+      }
+    }
+
+    if (referencesKey && media.visibility === "private") {
+      return { isPrivate: true, ownerId: media.userId };
+    }
+  }
+
+  return { isPrivate: false };
 }
 
 export async function handleLegacy(request: Request): Promise<Response> {
@@ -78,22 +116,101 @@ export async function handleLegacy(request: Request): Promise<Response> {
     bucket = supabaseAdmin.storage.from("uploads");
   }
 
+  const loadDbState = async (): Promise<boolean> => {
+    let allowSupabaseWrite = true;
+    if (useSupabase && supabaseAdmin) {
+      const { data: row, error: loadError } = await supabaseAdmin
+        .from("app_state")
+        .select("data")
+        .eq("id", 1)
+        .maybeSingle();
+
+      if (loadError) {
+        allowSupabaseWrite = false;
+        console.error("[MastiBase] Failed to load app_state from Supabase:", loadError.message);
+      } else {
+        db.__dirty = false;
+        if (row?.data) {
+          db.__hydrate(row.data);
+        }
+      }
+    } else {
+      if (!localHydrated) {
+        localHydrated = true;
+        if (fs.existsSync(LOCAL_STATE_FILE)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(LOCAL_STATE_FILE, "utf-8"));
+            db.__hydrate(parsed);
+          } catch {
+            // Use default seeded db state
+          }
+        }
+      }
+      db.__dirty = false;
+    }
+    return allowSupabaseWrite;
+  };
+
   // Media files: serve from Supabase storage if configured, otherwise local /tmp/mastibase-uploads with full HTTP 206 Byte-Range streaming.
   if (url.pathname.startsWith("/uploads/")) {
-    const rawName = decodeURIComponent(url.pathname.slice("/uploads/".length));
-    const safeKey = normalizeStorageKey(rawName);
-    if (!safeKey) {
+    let rawName = "";
+    try {
+      rawName = decodeURIComponent(url.pathname.slice("/uploads/".length));
+    } catch {
       return Response.json({ success: false, error: "Invalid media key" }, { status: 400, headers: CORS });
     }
+    const safeKey = normalizeStorageKey(rawName);
+    const mimeType = safeKey ? getSafeServeMimeType(safeKey) : null;
+    if (!safeKey || !mimeType) {
+      return Response.json({ success: false, error: "Unsupported or invalid media key" }, { status: 403, headers: CORS });
+    }
+
+    await loadDbState();
+    const { isPrivate, ownerId } = isMediaPrivateForKey(safeKey);
+    if (isPrivate) {
+      const signedToken = url.searchParams.get("st");
+      let authorized = verifySignedUploadToken(safeKey, signedToken);
+
+      if (!authorized) {
+        const apiKey = request.headers.get("x-api-key") || url.searchParams.get("apiKey") || url.searchParams.get("api_key");
+        const authHeader = request.headers.get("authorization");
+        const tokenOrKey = apiKey?.trim() || (authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
+        if (tokenOrKey) {
+          const user = await resolveUserFromAuth(tokenOrKey);
+          if (user && (user.role === "admin" || (ownerId && user.id === ownerId))) {
+            authorized = true;
+          }
+        }
+      }
+
+      if (!authorized) {
+        return Response.json(
+          { success: false, error: "Access denied: Private media file requires authorization" },
+          { status: 403, headers: { ...CORS, ...UPLOAD_SECURITY_HEADERS, "Cache-Control": "private, no-store" } }
+        );
+      }
+    }
+
+    const cacheControl = isPrivate ? "private, no-store" : "public, max-age=86400";
+
     if (useSupabase && bucket) {
-      const { data, error } = await bucket.createSignedUrl(safeKey, 60 * 60 * 24 * 7);
+      const { data, error } = await bucket.createSignedUrl(safeKey, isPrivate ? 60 * 15 : 60 * 60 * 24 * 7);
       if (error || !data) {
         return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
       }
-      return new Response(null, { status: 302, headers: { ...CORS, Location: data.signedUrl, "Cache-Control": "public, max-age=3600" } });
+      return new Response(null, {
+        status: 302,
+        headers: {
+          ...CORS,
+          ...UPLOAD_SECURITY_HEADERS,
+          Location: data.signedUrl,
+          "Cache-Control": isPrivate ? "private, no-store" : "public, max-age=3600",
+        },
+      });
     }
-    const localPath = path.join(LOCAL_UPLOADS_DIR, safeKey);
-    if (!fs.existsSync(localPath)) {
+
+    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, safeKey);
+    if (!localPath || !fs.existsSync(localPath)) {
       return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
     }
     const stat = fs.statSync(localPath);
@@ -102,9 +219,10 @@ export async function handleLegacy(request: Request): Promise<Response> {
     const parsed = parseByteRange(rangeHeader, totalSize);
     const commonHeaders: Record<string, string> = {
       ...CORS,
-      "Content-Type": getMimeType(safeKey),
+      ...UPLOAD_SECURITY_HEADERS,
+      "Content-Type": mimeType,
       "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=86400",
+      "Cache-Control": cacheControl,
     };
 
     if (parsed.status === 416) {
@@ -151,8 +269,8 @@ export async function handleLegacy(request: Request): Promise<Response> {
       if (error || !data) throw new Error(error?.message || "Media file not found in cloud storage");
       return new Uint8Array(await data.arrayBuffer());
     }
-    const localPath = path.join(LOCAL_UPLOADS_DIR, key);
-    if (!fs.existsSync(localPath)) {
+    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+    if (!localPath || !fs.existsSync(localPath)) {
       throw new Error(`Media file not found: ${key}`);
     }
     return new Uint8Array(fs.readFileSync(localPath));
@@ -160,14 +278,15 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
   const saveUploadBuffer = async (name: string, value: Uint8Array | Buffer | string, type: string): Promise<void> => {
     const key = normalizeStorageKey(name);
-    if (!key) throw new Error("Invalid media storage key");
+    if (!key || !isSupportedServeKey(key)) throw new Error("Invalid or unsupported media storage key");
     if (useSupabase && bucket) {
       const body = typeof value === "string" ? value : new Blob([new Uint8Array(value)], { type });
       const { error } = await bucket.upload(key, body, { contentType: type, upsert: true });
       if (error) throw new Error(`Asset upload failed: ${error.message}`);
       return;
     }
-    const localPath = path.join(LOCAL_UPLOADS_DIR, key);
+    const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+    if (!localPath) throw new Error("Upload path escaped storage root");
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     if (typeof value === "string") {
       fs.writeFileSync(localPath, value, "utf-8");
@@ -200,14 +319,14 @@ export async function handleLegacy(request: Request): Promise<Response> {
         if (!current) return null;
 
         const mergedPatch: Record<string, any> = { ...patch };
-        if (patch.qualityFiles) {
-          mergedPatch.qualityFiles = { ...(current.qualityFiles || {}), ...patch.qualityFiles };
+        if (patch["qualityFiles"]) {
+          mergedPatch["qualityFiles"] = { ...(current.qualityFiles || {}), ...patch["qualityFiles"] };
         }
-        if (patch.qualitySizes) {
-          mergedPatch.qualitySizes = { ...(current.qualitySizes || {}), ...patch.qualitySizes };
+        if (patch["qualitySizes"]) {
+          mergedPatch["qualitySizes"] = { ...(current.qualitySizes || {}), ...patch["qualitySizes"] };
         }
-        if (patch.hlsFiles) {
-          mergedPatch.hlsFiles = { ...(current.hlsFiles || {}), ...patch.hlsFiles };
+        if (patch["hlsFiles"]) {
+          mergedPatch["hlsFiles"] = { ...(current.hlsFiles || {}), ...patch["hlsFiles"] };
         }
 
         const updated = db.updateMediaFile(mediaId, mergedPatch as any);
@@ -263,40 +382,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const isReadOnly = request.method === "GET" || request.method === "HEAD";
 
   const executeWithDb = async (): Promise<Response> => {
-    let allowSupabaseWrite = true;
-
-    // Load database state.
-    if (useSupabase && supabaseAdmin) {
-      const { data: row, error: loadError } = await supabaseAdmin
-        .from("app_state")
-        .select("data")
-        .eq("id", 1)
-        .maybeSingle();
-
-      if (loadError) {
-        // Never overwrite remote database when reading failed transiently.
-        allowSupabaseWrite = false;
-        console.error("[MastiBase] Failed to load app_state from Supabase:", loadError.message);
-      } else {
-        db.__dirty = false;
-        if (row?.data) {
-          db.__hydrate(row.data);
-        }
-      }
-    } else {
-      if (!localHydrated) {
-        localHydrated = true;
-        if (fs.existsSync(LOCAL_STATE_FILE)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(LOCAL_STATE_FILE, "utf-8"));
-            db.__hydrate(parsed);
-          } catch {
-            // Use default seeded db state
-          }
-        }
-      }
-      db.__dirty = false;
-    }
+    const allowSupabaseWrite = await loadDbState();
 
     const req: any = {
       method: request.method,
@@ -316,13 +402,20 @@ export async function handleLegacy(request: Request): Promise<Response> {
       header(n: string) { return headers[n.toLowerCase()]; },
       _saveUpload: async (name: string, file: File, type: string) => {
         const key = normalizeStorageKey(name);
-        if (!key) throw new Error("Invalid upload file key");
+        const normalizedMime = normalizeUploadedMime(type);
+        if (!key || !isSupportedServeKey(key) || !normalizedMime || normalizedMime === "application/octet-stream") {
+          throw new Error("Unsupported or unsafe upload file type");
+        }
+        if (typeof file?.size === "number" && file.size > MAX_UPLOAD_FILE_BYTES) {
+          throw new Error("Uploaded file exceeds size limit");
+        }
         if (useSupabase && bucket) {
-          const { error } = await bucket.upload(key, file, { contentType: type, upsert: true });
+          const { error } = await bucket.upload(key, file, { contentType: normalizedMime, upsert: true });
           if (error) throw new Error(`Upload failed: ${error.message}`);
           return;
         }
-        const localPath = path.join(LOCAL_UPLOADS_DIR, key);
+        const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
+        if (!localPath) throw new Error("Upload path escaped storage root");
         fs.mkdirSync(path.dirname(localPath), { recursive: true });
         const ab = await file.arrayBuffer();
         fs.writeFileSync(localPath, Buffer.from(ab));
@@ -342,7 +435,11 @@ export async function handleLegacy(request: Request): Promise<Response> {
     if (!res.ended) {
       if (result?.err) {
         console.error("[MastiBase] Unhandled error:", result.err);
-        res.status(500).json({ success: false, error: result.err?.message || "Server error" });
+        const status = Number(result.err?.statusCode || result.err?.status) || 400;
+        res.status(status >= 400 && status < 600 ? status : 500).json({
+          success: false,
+          error: result.err?.message || "Server error",
+        });
       } else {
         res.status(404).json({ success: false, error: "Endpoint not found" });
       }

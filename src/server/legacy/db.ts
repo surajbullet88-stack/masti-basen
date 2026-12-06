@@ -16,6 +16,22 @@ import {
   FeedMode,
   WatchTelemetryInput
 } from './services/recommendation';
+import { validateSafeAssetUrl, validateRemoteMediaUrl } from './services/urlSafety';
+import { resolveContainedPath, sanitizeFolderName } from './services/uploadSafety';
+
+function generateRandomApiKey(): string {
+  try {
+    const bytes = new Uint8Array(12);
+    globalThis.crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return `mb_live_${hex}`;
+  } catch {
+    return 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
+  }
+}
 
 const DATA_DIR = path.resolve('/', 'data');
 const UPLOADS_DIR = path.resolve('/', 'uploads');
@@ -50,6 +66,7 @@ interface DatabaseSchema {
   creator_challenge_progress: CreatorChallengeProgress[];
   challenge_view_events: ChallengeViewEvent[];
   wallet_transactions: WalletTransaction[];
+  revoked_api_keys?: string[];
   admob_config?: AdMobConfig;
 }
 
@@ -75,6 +92,7 @@ class Database {
     creator_challenge_progress: [],
     challenge_view_events: [],
     wallet_transactions: [],
+    revoked_api_keys: [],
     admob_config: {
       appId: 'ca-app-pub-3940256099942544~3347511713',
       bannerAdUnitId: 'ca-app-pub-3940256099942544/6300978111',
@@ -123,6 +141,7 @@ class Database {
   private liveViewers: Map<string, number> = new Map();
   private callSignals: Array<{ id: string; senderId: string; receiverId: string; type: string; payload: any; createdAt: string }> = [];
   private activeCallsList: Array<{ callId: string; callerId: string; receiverId: string; status: 'ringing' | 'connected' | 'ended'; callType: 'audio' | 'video'; createdAt: string }> = [];
+  private viewEarningClaims: Map<string, number> = new Map();
   private isLoaded = false;
 
   constructor() {
@@ -246,11 +265,19 @@ class Database {
         changed = true;
       }
     }
+    if (!Array.isArray(this.data.revoked_api_keys)) {
+      this.data.revoked_api_keys = [];
+      changed = true;
+    }
     const owner = this.data.users.find(
       u => u.id === 'usr_rajkali_owner' || (u.email && u.email.toLowerCase() === 'rajkalikumar8789@gmail.com')
     );
-    const configuredMasterKey = 'mb_live_rajkali_8789_7b31a6fe89d24643';
-    if (owner && !this.data.api_keys.some(k => k.key === configuredMasterKey)) {
+    const envMasterKey = process.env['ADMIN_API_KEY']?.trim();
+    const configuredMasterKey = envMasterKey || (owner?.apiKey && !this.isApiKeyRevoked(owner.apiKey) ? owner.apiKey : '');
+    if (owner && configuredMasterKey && !this.isApiKeyRevoked(configuredMasterKey) && !this.data.api_keys.some(k => k.key === configuredMasterKey)) {
+      if (owner.apiKey !== configuredMasterKey) {
+        owner.apiKey = configuredMasterKey;
+      }
       this.data.api_keys.push({
         id: 'key_rajkali_master',
         userId: owner.id,
@@ -272,7 +299,7 @@ class Database {
 
     const ownerEmail = 'rajkalikumar8789@gmail.com';
     const ownerId = 'usr_rajkali_owner';
-    const ownerApiKey = 'mb_live_rajkali_8789_7b31a6fe89d24643';
+    const ownerApiKey = process.env['ADMIN_API_KEY']?.trim() || generateRandomApiKey();
 
     const ownerUser: User = {
       id: ownerId,
@@ -360,7 +387,7 @@ class Database {
 
     // Ensure primary owner exists
     const ownerExists = this.data.users.find(u => u.email.toLowerCase() === 'rajkalikumar8789@gmail.com');
-    const configuredMasterKey = 'mb_live_rajkali_8789_7b31a6fe89d24643';
+    const configuredMasterKey = process.env['ADMIN_API_KEY']?.trim() || generateRandomApiKey();
     if (!ownerExists) {
       const salt = bcrypt.genSaltSync(10);
       const initialAdminPwd = process.env['ADMIN_PASSWORD'];
@@ -379,7 +406,7 @@ class Database {
         updatedAt: new Date().toISOString()
       });
 
-      if (!this.data.api_keys.some(k => k.key === configuredMasterKey)) {
+      if (!this.isApiKeyRevoked(configuredMasterKey) && !this.data.api_keys.some(k => k.key === configuredMasterKey)) {
         this.data.api_keys.push({
           id: 'key_rajkali_master',
           userId: ownerId,
@@ -481,6 +508,7 @@ class Database {
       else next[k] = Array.isArray(parsed[k]) ? parsed[k] : [];
     }
     this.data = next;
+    this.viewEarningClaims.clear();
     this.ensureOwnerUserExists();
   }
   __snapshot() { return this.data; }
@@ -905,6 +933,10 @@ class Database {
     if (updates.username !== undefined) {
       const cleanUsername = String(updates.username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
       if (cleanUsername) {
+        const conflict = this.findUserByUsernameConflict(cleanUsername, user.id);
+        if (conflict) {
+          return { success: false, error: `Username "${cleanUsername}" is already taken.` };
+        }
         user.username = cleanUsername;
       }
     }
@@ -955,15 +987,79 @@ class Database {
     return { updatedCount, success: true };
   }
 
+  private isApiKeyRevoked(apiKey: string): boolean {
+    if (!apiKey) return false;
+    return Array.isArray(this.data.revoked_api_keys) && this.data.revoked_api_keys.includes(apiKey);
+  }
+
+  private normalizeUsername(raw?: string): string {
+    return String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+  }
+
+  private normalizePhoneKey(raw?: string): string {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const digits = trimmed.replace(/\D/g, '');
+    return digits.length >= 6 ? digits : trimmed.toLowerCase();
+  }
+
+  private findUserByUsernameConflict(username?: string, excludeUserId?: string): User | undefined {
+    const clean = this.normalizeUsername(username);
+    if (!clean) return undefined;
+    return this.data.users.find(
+      u => u.id !== excludeUserId && this.normalizeUsername(u.username) === clean
+    );
+  }
+
+  private findUserByPhoneConflict(phoneNumber?: string, excludeUserId?: string): User | undefined {
+    const clean = this.normalizePhoneKey(phoneNumber);
+    if (!clean) return undefined;
+    return this.data.users.find(
+      u => u.id !== excludeUserId && this.normalizePhoneKey(u.phoneNumber) === clean
+    );
+  }
+
+  private assertUniqueIdentityFields(
+    fields: { email?: string; username?: string; phoneNumber?: string },
+    excludeUserId?: string
+  ): void {
+    if (fields.email) {
+      const cleanEmail = String(fields.email).trim().toLowerCase();
+      const conflictEmail = this.data.users.find(
+        u => u.id !== excludeUserId && u.email && u.email.toLowerCase() === cleanEmail
+      );
+      if (conflictEmail) {
+        const err: any = new Error('An account with this email already exists.');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    if (fields.username) {
+      if (this.findUserByUsernameConflict(fields.username, excludeUserId)) {
+        const err: any = new Error('Username is already taken by another user.');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    if (fields.phoneNumber) {
+      if (this.findUserByPhoneConflict(fields.phoneNumber, excludeUserId)) {
+        const err: any = new Error('Phone number is already registered to another user.');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+
   createUserWithFirebase(params: {
     firebaseUid: string;
     email?: string;
+    emailVerified?: boolean;
     name?: string;
     avatarUrl?: string;
     phoneNumber?: string;
     username?: string;
   }): User {
-    // Check if user already exists by firebaseUid or id or email
+    // Check if user already exists by firebaseUid or id
     const existingByUid = this.findUserByFirebaseUid(params.firebaseUid) || this.findUserByIdentifier(params.firebaseUid);
     if (existingByUid) {
       let updated = false;
@@ -971,7 +1067,12 @@ class Database {
         existingByUid.firebaseUid = params.firebaseUid;
         updated = true;
       }
-      if (params.email && (!existingByUid.email || existingByUid.email.endsWith('@firebase.mastibash.io') || existingByUid.email.endsWith('@mastiapp.io') || existingByUid.email.endsWith('@users.mastibase.app'))) {
+      if (
+        params.email &&
+        params.emailVerified === true &&
+        (!existingByUid.email || existingByUid.email.endsWith('@firebase.mastibash.io') || existingByUid.email.endsWith('@mastiapp.io') || existingByUid.email.endsWith('@users.mastibase.app')) &&
+        !this.data.users.some(u => u.id !== existingByUid.id && u.email?.toLowerCase() === params.email!.toLowerCase())
+      ) {
         existingByUid.email = params.email.toLowerCase();
         updated = true;
       }
@@ -984,6 +1085,7 @@ class Database {
         updated = true;
       }
       if (params.phoneNumber && !existingByUid.phoneNumber) {
+        this.assertUniqueIdentityFields({ phoneNumber: params.phoneNumber }, existingByUid.id);
         existingByUid.phoneNumber = params.phoneNumber;
         updated = true;
       }
@@ -994,10 +1096,15 @@ class Database {
       return existingByUid;
     }
 
-    // Check if user exists by email (includes recovery when Firebase account was deleted & re-registered with same Gmail)
+    // Account recovery / linking by email REQUIRES verified email proof
     if (params.email) {
       const existingByEmail = this.findUserByEmail(params.email);
       if (existingByEmail) {
+        if (params.emailVerified !== true) {
+          const err: any = new Error('Verified email is required before linking or recovering an existing account.');
+          err.statusCode = 403;
+          throw err;
+        }
         if (existingByEmail.firebaseUid && existingByEmail.firebaseUid !== params.firebaseUid) {
           const prevIds: string[] = Array.isArray((existingByEmail as any).previousIds)
             ? (existingByEmail as any).previousIds
@@ -1008,9 +1115,9 @@ class Database {
         }
         existingByEmail.firebaseUid = params.firebaseUid;
         if (!existingByEmail.apiKey) {
-          existingByEmail.apiKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
+          existingByEmail.apiKey = generateRandomApiKey();
         }
-        if (!this.data.api_keys.some(k => k.key === existingByEmail.apiKey)) {
+        if (!this.isApiKeyRevoked(existingByEmail.apiKey) && !this.data.api_keys.some(k => k.key === existingByEmail.apiKey)) {
           this.data.api_keys.push({
             id: 'key_' + uuidv4().slice(0, 8),
             userId: existingByEmail.id,
@@ -1021,18 +1128,33 @@ class Database {
         }
         if (params.name && !existingByEmail.name) existingByEmail.name = params.name;
         if (params.avatarUrl && !(existingByEmail as any).avatarUrl) (existingByEmail as any).avatarUrl = params.avatarUrl;
-        if (params.phoneNumber && !existingByEmail.phoneNumber) existingByEmail.phoneNumber = params.phoneNumber;
+        if (params.phoneNumber && !existingByEmail.phoneNumber) {
+          this.assertUniqueIdentityFields({ phoneNumber: params.phoneNumber }, existingByEmail.id);
+          existingByEmail.phoneNumber = params.phoneNumber;
+        }
         existingByEmail.updatedAt = new Date().toISOString();
         this.persist();
         return existingByEmail;
       }
     }
 
+    if (params.phoneNumber) {
+      this.assertUniqueIdentityFields({ phoneNumber: params.phoneNumber });
+    }
+    if (params.username) {
+      this.assertUniqueIdentityFields({ username: params.username });
+    }
+
     const id = 'usr_' + uuidv4().slice(0, 8);
-    const apiKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
+    const apiKey = generateRandomApiKey();
     const email = (params.email || `${params.firebaseUid}@users.mastibase.app`).toLowerCase();
     const displayName = params.name || params.email?.split('@')[0] || `Masti Creator ${params.firebaseUid.slice(0, 5)}`;
-    const username = params.username || (params.email ? params.email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') : `user_${params.firebaseUid.slice(0, 6)}`);
+    let username = params.username
+      ? this.normalizeUsername(params.username)
+      : (params.email ? params.email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase() : `user_${params.firebaseUid.slice(0, 6).toLowerCase()}`);
+    if (username && this.findUserByUsernameConflict(username)) {
+      username = `${username}_${id.slice(-4)}`;
+    }
 
     const newUser: User = {
       id,
@@ -1090,6 +1212,21 @@ class Database {
     const user = this.findUserByIdentifier(userId);
     if (!user) return null;
 
+    if (updates.username !== undefined) {
+      const cleanUsername = this.normalizeUsername(updates.username);
+      if (cleanUsername) {
+        this.assertUniqueIdentityFields({ username: cleanUsername }, user.id);
+        user.username = cleanUsername;
+      }
+    }
+    if (updates.phoneNumber !== undefined) {
+      const cleanPhone = String(updates.phoneNumber).trim();
+      if (cleanPhone) {
+        this.assertUniqueIdentityFields({ phoneNumber: cleanPhone }, user.id);
+      }
+      user.phoneNumber = cleanPhone;
+    }
+
     if (updates.name !== undefined && String(updates.name).trim()) {
       const nextName = String(updates.name).trim();
       user.name = nextName;
@@ -1101,10 +1238,6 @@ class Database {
       for (const c of this.data.comments) {
         if (c.userId === user.id) c.userName = nextName;
       }
-    }
-    if (updates.username !== undefined) {
-      const cleanUsername = String(updates.username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-      if (cleanUsername) user.username = cleanUsername;
     }
     if (updates.avatarUrl !== undefined) {
       const nextAvatar = String(updates.avatarUrl || '').trim();
@@ -1125,7 +1258,6 @@ class Database {
         ...updates.socialLinks
       };
     }
-    if (updates.phoneNumber !== undefined) user.phoneNumber = String(updates.phoneNumber).trim();
     if (updates.privacySettings !== undefined) user.privacySettings = { ...user.privacySettings, ...updates.privacySettings };
     if (updates.notificationSettings !== undefined) user.notificationSettings = { ...user.notificationSettings, ...updates.notificationSettings };
     if (updates.blockedUsers !== undefined) user.blockedUsers = updates.blockedUsers;
@@ -1137,16 +1269,19 @@ class Database {
   }
 
   findUserByApiKey(apiKey: string): User | undefined {
-    // Check primary user key
-    const directUser = this.data.users.find(u => u.apiKey === apiKey);
-    if (directUser) return directUser;
+    if (!apiKey || this.isApiKeyRevoked(apiKey)) return undefined;
 
-    // Check registered api_keys table (do NOT dirty DB on read-only auth check)
+    // Check registered api_keys table first so revoked keys never fall through
     const keyRecord = this.data.api_keys.find(k => k.key === apiKey);
     if (keyRecord) {
       keyRecord.lastUsedAt = new Date().toISOString();
       return this.findUserById(keyRecord.userId);
     }
+
+    // Legacy user primary key fallback (only if non-empty and not in revoked list)
+    const directUser = this.data.users.find(u => u.apiKey && u.apiKey === apiKey);
+    if (directUser) return directUser;
+
     return undefined;
   }
 
@@ -1157,20 +1292,35 @@ class Database {
   createUser(userData: { 
     name: string; 
     email: string; 
+    username?: string;
     password?: string; 
     phoneNumber?: string; 
     authProvider?: 'email' | 'google' | 'phone';
     role?: 'admin' | 'user' 
   }): User {
+    const cleanEmail = userData.email.trim().toLowerCase();
+    this.assertUniqueIdentityFields({
+      email: cleanEmail,
+      username: userData.username,
+      phoneNumber: userData.phoneNumber,
+    });
+
     const salt = bcrypt.genSaltSync(10);
     const passwordHash = userData.password ? bcrypt.hashSync(userData.password, salt) : '';
     const id = 'usr_' + uuidv4().slice(0, 8);
-    const apiKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
+    const apiKey = generateRandomApiKey();
+    let username = userData.username
+      ? this.normalizeUsername(userData.username)
+      : cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
+    if (username && this.findUserByUsernameConflict(username)) {
+      username = `${username}_${id.slice(-4)}`;
+    }
 
     const newUser: User = {
       id,
       name: userData.name,
-      email: userData.email.toLowerCase(),
+      username,
+      email: cleanEmail,
       phoneNumber: userData.phoneNumber,
       authProvider: userData.authProvider || 'email',
       passwordHash,
@@ -1591,26 +1741,27 @@ class Database {
     const id = 'med_' + uuidv4().slice(0, 10);
     const now = new Date().toISOString();
 
-    // Auto-resolve user folder if not explicitly provided or generic
-    let resolvedFolder = (media.folder || '').trim().replace(/[\/\\:*?"<>|]/g, '_');
-    if (!resolvedFolder || resolvedFolder.toLowerCase() === 'general' || resolvedFolder.toLowerCase() === 'all') {
-      if (media.userName) {
-        resolvedFolder = media.userName.trim().replace(/[\/\\:*?"<>|]/g, '_');
-      } else if (media.userEmail) {
-        resolvedFolder = media.userEmail.split('@')[0].replace(/[\/\\:*?"<>|]/g, '_');
-      } else if (media.userId) {
-        const found = this.findUserById(media.userId);
-        if (found) {
-          resolvedFolder = (found.name || found.email.split('@')[0]).trim().replace(/[\/\\:*?"<>|]/g, '_');
-        }
-      }
+    let fallbackFolder = 'General';
+    if (media.userName) {
+      fallbackFolder = media.userName;
+    } else if (media.userEmail) {
+      fallbackFolder = media.userEmail.split('@')[0];
+    } else if (media.userId) {
+      const found = this.findUserById(media.userId);
+      if (found) fallbackFolder = found.name || found.email.split('@')[0];
     }
-    if (!resolvedFolder) {
-      resolvedFolder = 'General';
-    }
+    const rawFolder = String(media.folder || '').trim();
+    const useFallback = !rawFolder || rawFolder.toLowerCase() === 'general' || rawFolder.toLowerCase() === 'all';
+    const resolvedFolder = sanitizeFolderName(useFallback ? fallbackFolder : rawFolder, 'General');
 
     const canonicalOwnerId = media.userId ? this.resolveCanonicalUserId(media.userId) : (media.userEmail ? this.resolveCanonicalUserId(media.userEmail) : 'usr_anonymous');
     const ownerUser = canonicalOwnerId !== 'usr_anonymous' ? this.findUserByIdentifier(canonicalOwnerId) : undefined;
+
+    const sanitizeOptionalAsset = (raw?: string) => {
+      if (!raw || typeof raw !== 'string') return undefined;
+      const checked = validateSafeAssetUrl(raw);
+      return checked.ok ? checked.url : undefined;
+    };
 
     const inferredOriginal =
       media.isOriginal !== undefined
@@ -1622,8 +1773,22 @@ class Database {
             !(media.tags || []).some(t => ['url_import', 'repost', 'duet_copy', 'copied'].includes(String(t).toLowerCase()))
           );
 
+    const safePoster = sanitizeOptionalAsset(media.posterUrl);
+    const safeThumb = sanitizeOptionalAsset(media.thumbnailUrl);
+    const safeAudio = sanitizeOptionalAsset((media as any).audioUrl);
+    const safeMusic = media.music
+      ? {
+          ...media.music,
+          url: sanitizeOptionalAsset(media.music.url),
+        }
+      : undefined;
+
     const newMedia: MediaFile = {
       ...media,
+      posterUrl: safePoster,
+      thumbnailUrl: safeThumb,
+      audioUrl: safeAudio,
+      music: safeMusic,
       userId: ownerUser?.id || canonicalOwnerId || media.userId,
       userEmail: media.userEmail || ownerUser?.email,
       userName: media.userName || ownerUser?.name,
@@ -1655,9 +1820,45 @@ class Database {
     const index = this.data.media_files.findIndex(m => m.id === id);
     if (index === -1) return undefined;
 
+    const current = this.data.media_files[index];
+    const safeUpdates: Record<string, any> = {};
+    for (const key of Object.keys(updates || {})) {
+      if (!Object.hasOwn(updates as object, key)) continue;
+      if (key === 'id' || key === 'createdAt' || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
+      safeUpdates[key] = (updates as any)[key];
+    }
+
+    if (safeUpdates.folder !== undefined) {
+      safeUpdates.folder = sanitizeFolderName(safeUpdates.folder, current.folder || 'General');
+    }
+    for (const urlField of ['fileUrl', 'videoUrl', 'posterUrl', 'thumbnailUrl', 'audioUrl'] as const) {
+      if (safeUpdates[urlField] !== undefined && safeUpdates[urlField] !== null && safeUpdates[urlField] !== '') {
+        const checked = validateSafeAssetUrl(safeUpdates[urlField]);
+        if (!checked.ok) {
+          const err: any = new Error(checked.error);
+          err.statusCode = 400;
+          throw err;
+        }
+        safeUpdates[urlField] = checked.url;
+      }
+    }
+    if (safeUpdates.music && typeof safeUpdates.music === 'object' && safeUpdates.music.url) {
+      const checked = validateSafeAssetUrl(safeUpdates.music.url);
+      if (!checked.ok) {
+        const err: any = new Error(checked.error);
+        err.statusCode = 400;
+        throw err;
+      }
+      safeUpdates.music = { ...safeUpdates.music, url: checked.url };
+    }
+
     this.data.media_files[index] = {
-      ...this.data.media_files[index],
-      ...updates,
+      ...current,
+      ...safeUpdates,
+      id: current.id,
+      createdAt: current.createdAt,
       updatedAt: new Date().toISOString()
     };
     this.persist();
@@ -1668,27 +1869,23 @@ class Database {
     const media = this.getMediaById(id);
     if (!media) return false;
 
-    // If file is stored locally in /uploads, delete it from disk
-    if (media.storedName && !media.fileUrl.startsWith('http://') && !media.fileUrl.startsWith('https://')) {
-      const localPath = path.join(UPLOADS_DIR, media.storedName);
-      if (fs.existsSync(localPath)) {
+    const unlinkContained = (relativeKey: string) => {
+      const localPath = resolveContainedPath(UPLOADS_DIR, relativeKey);
+      if (localPath && fs.existsSync(localPath)) {
         try {
           fs.unlinkSync(localPath);
         } catch (err) {
           console.warn('Could not delete local file:', err);
         }
       }
+    };
+
+    if (media.storedName && !media.fileUrl.startsWith('http://') && !media.fileUrl.startsWith('https://')) {
+      unlinkContained(media.storedName);
     } else if (media.fileUrl.includes('/uploads/')) {
       const parts = media.fileUrl.split('/uploads/');
       if (parts[1]) {
-        const localPath = path.join(UPLOADS_DIR, parts[1]);
-        if (fs.existsSync(localPath)) {
-          try {
-            fs.unlinkSync(localPath);
-          } catch (err) {
-            console.warn('Could not delete local file:', err);
-          }
-        }
+        unlinkContained(parts[1].split('?')[0]);
       }
     }
 
@@ -1709,9 +1906,9 @@ class Database {
 
   // API Key operations
   getUserApiKeys(userId: string): ApiKey[] {
-    const keys = this.data.api_keys.filter(k => k.userId === userId);
+    const keys = this.data.api_keys.filter(k => k.userId === userId && !this.isApiKeyRevoked(k.key));
     const user = this.findUserById(userId);
-    if (user?.apiKey && !keys.some(k => k.key === user.apiKey)) {
+    if (user?.apiKey && !this.isApiKeyRevoked(user.apiKey) && !keys.some(k => k.key === user.apiKey)) {
       const primaryKeyRecord: ApiKey = {
         id: 'key_' + uuidv4().slice(0, 8),
         userId: user.id,
@@ -1731,7 +1928,7 @@ class Database {
       id: 'key_' + uuidv4().slice(0, 8),
       userId,
       keyName: keyName || 'API Key',
-      key: 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24),
+      key: generateRandomApiKey(),
       createdAt: new Date().toISOString()
     };
     this.data.api_keys.push(newKey);
@@ -1740,13 +1937,27 @@ class Database {
   }
 
   deleteApiKey(id: string, userId: string): boolean {
-    const initialLen = this.data.api_keys.length;
-    this.data.api_keys = this.data.api_keys.filter(k => !(k.id === id && k.userId === userId));
-    if (this.data.api_keys.length !== initialLen) {
-      this.persist();
-      return true;
+    const target = this.data.api_keys.find(k => k.id === id && k.userId === userId);
+    if (!target) {
+      return false;
     }
-    return false;
+
+    if (!Array.isArray(this.data.revoked_api_keys)) {
+      this.data.revoked_api_keys = [];
+    }
+    if (target.key && !this.data.revoked_api_keys.includes(target.key)) {
+      this.data.revoked_api_keys.push(target.key);
+    }
+
+    const user = this.findUserById(userId);
+    if (user && user.apiKey === target.key) {
+      user.apiKey = '';
+      user.updatedAt = new Date().toISOString();
+    }
+
+    this.data.api_keys = this.data.api_keys.filter(k => !(k.id === id && k.userId === userId));
+    this.persist();
+    return true;
   }
 
   // Stats
@@ -2034,12 +2245,23 @@ class Database {
     const effectiveUserId = actor?.id || resolvedId || 'anonymous';
     const actorAliasSet = this.getUserAliasIds(actor, effectiveUserId);
 
+    let safeShareUrl: string | undefined;
+    if (shareUrl && typeof shareUrl === 'string' && shareUrl.trim()) {
+      const checked = validateSafeAssetUrl(shareUrl.trim());
+      if (!checked.ok) {
+        const err: any = new Error(checked.error);
+        err.statusCode = 400;
+        throw err;
+      }
+      safeShareUrl = checked.url;
+    }
+
     const share: Share = {
       id: 'shr_' + uuidv4().slice(0, 8),
       mediaId,
       userId: effectiveUserId,
       platform: platform || 'direct',
-      shareUrl,
+      shareUrl: safeShareUrl,
       createdAt: new Date().toISOString()
     };
 
@@ -2550,13 +2772,32 @@ class Database {
           this.findUserByIdentifier(media.userId) ||
           ((media as any).userEmail ? this.findUserByIdentifier((media as any).userEmail) : undefined);
         const targetId = ownerUser?.id || ownerIdentifier;
+        const ownerAliases = this.getUserAliasIds(ownerUser, targetId);
         const ownerMonetization = this.getMonetizationData(targetId);
         const isOwnerMonetized =
           Boolean(ownerMonetization.isEnabled) &&
           (ownerMonetization.monetizationStatus === 'active' || ownerMonetization.monetizationStatus === 'approved');
 
-        if (isOwnerMonetized) {
-          // Exact Reel Pay Reward rate: rewardAmount per rewardViewsTarget views (no 15% cut)
+        const rawViewer = viewerId ? String(viewerId).trim() : '';
+        const canonicalViewerId = rawViewer ? this.resolveCanonicalUserId(rawViewer) : 'usr_anonymous';
+        const isAuthenticatedViewer =
+          Boolean(rawViewer) &&
+          canonicalViewerId !== 'usr_anonymous' &&
+          rawViewer.toLowerCase() !== 'anonymous' &&
+          rawViewer.toLowerCase() !== 'usr_anonymous';
+        const isSelfView = ownerAliases.has(canonicalViewerId.toLowerCase());
+        const claimKey = `${media.id}:${canonicalViewerId.toLowerCase()}`;
+        const lastClaimMs = this.viewEarningClaims.get(claimKey);
+        const isRepeatView = Boolean(lastClaimMs && Date.now() - lastClaimMs < 24 * 60 * 60 * 1000);
+
+        if (isOwnerMonetized && isAuthenticatedViewer && !isSelfView && !isRepeatView) {
+          this.viewEarningClaims.set(claimKey, Date.now());
+          if (this.viewEarningClaims.size > 50000) {
+            const firstKey = this.viewEarningClaims.keys().next().value;
+            if (firstKey) this.viewEarningClaims.delete(firstKey);
+          }
+
+          // Exact Reel Pay Reward rate: rewardAmount per rewardViewsTarget views
           const perViewEarning = ownerMonetization.perViewEarning !== undefined
             ? Number(ownerMonetization.perViewEarning)
             : Number((((ownerMonetization.rpm ?? 1.0) / 1000)).toFixed(6));
@@ -2567,15 +2808,23 @@ class Database {
             const baseTotal =
               settings.totalEarnings !== undefined && settings.totalEarnings !== null
                 ? Number(settings.totalEarnings)
-                : Number(ownerMonetization.totalEarnings || 0);
+                : 0;
             const baseWallet =
               settings.walletBalance !== undefined && settings.walletBalance !== null
                 ? Number(settings.walletBalance)
-                : Number(ownerMonetization.walletBalance || 0);
+                : 0;
             settings.totalEarnings = Number((baseTotal + perViewEarning).toFixed(6));
             settings.walletBalance = Number((baseWallet + perViewEarning).toFixed(6));
             (ownerUser as any).monetizationSettings = settings;
             ownerUser.updatedAt = new Date().toISOString();
+          }
+        } else if (isOwnerMonetized && ownerUser) {
+          // Lock uninitialized balances to 0 so ineligible views cannot inflate fallback gross calculations
+          const settings = { ...((ownerUser as any).monetizationSettings || {}) };
+          if (settings.totalEarnings === undefined || settings.walletBalance === undefined) {
+            if (settings.totalEarnings === undefined) settings.totalEarnings = 0;
+            if (settings.walletBalance === undefined) settings.walletBalance = 0;
+            (ownerUser as any).monetizationSettings = settings;
           }
         }
 
@@ -4228,8 +4477,11 @@ class Database {
         user.email = cleanEmail;
       }
       if (userData.username) {
-        const cleanUsername = String(userData.username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-        if (cleanUsername) user.username = cleanUsername;
+        const cleanUsername = this.normalizeUsername(userData.username);
+        if (cleanUsername) {
+          this.assertUniqueIdentityFields({ username: cleanUsername }, user.id);
+          user.username = cleanUsername;
+        }
       }
       if (hasSpecificName || !user.name) {
         const nextName = incomingName || user.name || 'Masti Creator';
@@ -4639,7 +4891,14 @@ class Database {
     return filtered;
   }
 
+  getCallById(callId: string) {
+    return this.activeCallsList.find(c => c.callId === callId);
+  }
+
   updateCallStatus(callId: string, status: 'connected' | 'ended') {
+    if (status !== 'connected' && status !== 'ended') {
+      return undefined;
+    }
     const call = this.activeCallsList.find(c => c.callId === callId);
     if (call) {
       call.status = status;
@@ -5164,57 +5423,294 @@ class Database {
 
   updateAdMobConfig(updates: Partial<AdMobConfig>): AdMobConfig {
     const current = this.getAdMobConfig();
-    const incoming = (updates && typeof updates === 'object') ? updates : {};
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+      const err: any = new Error('AdMob config payload must be a JSON object.');
+      err.statusCode = 400;
+      throw err;
+    }
 
-    const cleanStr = (val: unknown, fallback: string) =>
-      typeof val === 'string' ? val.trim() : fallback;
+    const ALLOWED_ADMOB_KEYS = new Set([
+      'appId',
+      'bannerAdUnitId',
+      'interstitialAdUnitId',
+      'rewardedAdUnitId',
+      'nativeAdUnitId',
+      'appOpenAdUnitId',
+      'customAdUnits',
+      'isAdMobEnabled',
+      'isMonetizationEnabled',
+      'testMode',
+      'adFrequency',
+      'reelsAdFrequency',
+      'isVideoCallingEnabled',
+      'isAudioCallingEnabled',
+      'isVirtualGiftingEnabled',
+      'isBadgesEnabled',
+      'isSubscriptionsEnabled',
+      'isStarsEnabled',
+      'isPremiumGoldEnabled',
+      'isVerificationEnabled',
+      'isLiveStreamingEnabled',
+      'isReferralEnabled',
+      'isCoinStoreEnabled',
+      'isMaintenanceMode',
+      'minWithdrawalAmount',
+      'earningRatePer1000Views',
+      'rewardViewsTarget',
+      'rewardAmount',
+      'announcementText',
+      'isUploadAllowed',
+      'appVersion',
+      'forceUpdate',
+      'updateUrl',
+      'theme',
+      'updatedAt',
+    ]);
 
-    const rawFreq = incoming.adFrequency ?? incoming.reelsAdFrequency ?? current.adFrequency ?? 4;
-    const parsedFreq = Math.floor(Number(rawFreq));
-    const adFrequency = Number.isFinite(parsedFreq) && parsedFreq >= 1
-      ? Math.min(100, parsedFreq)
-      : (current.adFrequency || 4);
+    const ALLOWED_THEME_KEYS = new Set([
+      'primaryColor',
+      'secondaryColor',
+      'fontFamily',
+      'borderRadius',
+      'layoutType',
+      'iconStyle',
+      'isDarkMode',
+      'cameraEngine',
+    ]);
+
+    const validationError = (msg: string) => {
+      const err: any = new Error(msg);
+      err.statusCode = 400;
+      return err;
+    };
+
+    const incoming = updates as Record<string, any>;
+    for (const key of Object.keys(incoming)) {
+      if (!Object.hasOwn(incoming, key)) continue;
+      if (!ALLOWED_ADMOB_KEYS.has(key)) {
+        throw validationError(`Unsupported AdMob configuration setting: "${key}".`);
+      }
+    }
+
+    const appIdPattern = /^ca-app-pub-\d{16}~\d{10}$/;
+    const unitIdPattern = /^ca-app-pub-\d{16}\/\d{10}$/;
+    const hexColorPattern = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+    const validateStringField = (key: string, maxLen = 128, pattern?: RegExp): string | undefined => {
+      if (incoming[key] === undefined) return undefined;
+      if (typeof incoming[key] !== 'string') {
+        throw validationError(`${key} must be a string.`);
+      }
+      const trimmed = incoming[key].trim();
+      if (trimmed.length > maxLen) {
+        throw validationError(`${key} exceeds maximum length (${maxLen}).`);
+      }
+      if (pattern && trimmed.length > 0 && !pattern.test(trimmed)) {
+        throw validationError(`${key} has an invalid format.`);
+      }
+      return trimmed;
+    };
+
+    const validateBooleanField = (key: string): boolean | undefined => {
+      if (incoming[key] === undefined) return undefined;
+      if (typeof incoming[key] !== 'boolean') {
+        throw validationError(`${key} must be a boolean.`);
+      }
+      return incoming[key];
+    };
+
+    const validateBoundedNumber = (key: string, min: number, max: number, integer = false): number | undefined => {
+      if (incoming[key] === undefined) return undefined;
+      const num = Number(incoming[key]);
+      if (!Number.isFinite(num) || num < min || num > max) {
+        throw validationError(`${key} must be a number between ${min} and ${max}.`);
+      }
+      return integer ? Math.floor(num) : num;
+    };
+
+    const validatedAppId = validateStringField('appId', 64, appIdPattern);
+    const validatedBannerId = validateStringField('bannerAdUnitId', 64, unitIdPattern);
+    const validatedInterstitialId = validateStringField('interstitialAdUnitId', 64, unitIdPattern);
+    const validatedRewardedId = validateStringField('rewardedAdUnitId', 64, unitIdPattern);
+    const validatedNativeId = validateStringField('nativeAdUnitId', 64, unitIdPattern);
+    const validatedAppOpenId = validateStringField('appOpenAdUnitId', 64, unitIdPattern);
+    const validatedAnnouncement = validateStringField('announcementText', 500);
+    const validatedAppVersion = validateStringField('appVersion', 32, /^[0-9]+(\.[0-9]+){0,3}(-[a-zA-Z0-9.-]+)?$/);
+
+    let validatedUpdateUrl: string | undefined;
+    if (incoming.updateUrl !== undefined) {
+      if (typeof incoming.updateUrl !== 'string') {
+        throw validationError('updateUrl must be a string.');
+      }
+      const trimmedUpdateUrl = incoming.updateUrl.trim();
+      if (trimmedUpdateUrl.length > 0) {
+        const checkedUrl = validateRemoteMediaUrl(trimmedUpdateUrl);
+        if (!checkedUrl.ok) {
+          throw validationError(`updateUrl is invalid: ${checkedUrl.error}`);
+        }
+        validatedUpdateUrl = checkedUrl.url;
+      } else {
+        validatedUpdateUrl = '';
+      }
+    }
+
+    const freqInput = incoming.adFrequency ?? incoming.reelsAdFrequency;
+    let adFrequency = current.adFrequency || 4;
+    if (freqInput !== undefined) {
+      const parsedFreq = Number(freqInput);
+      if (!Number.isFinite(parsedFreq) || parsedFreq < 1 || parsedFreq > 100) {
+        throw validationError('adFrequency must be a number between 1 and 100.');
+      }
+      adFrequency = Math.floor(parsedFreq);
+    }
 
     const allowedTypes = new Set(['banner', 'interstitial', 'rewarded', 'native', 'app_open']);
-    const customAdUnits = Array.isArray(incoming.customAdUnits)
-      ? incoming.customAdUnits
-          .filter((u: any) => u && typeof u === 'object' && typeof u.unitId === 'string' && u.unitId.trim().length > 0)
-          .map((u: any, idx: number) => ({
-            id: typeof u.id === 'string' && u.id.trim() ? u.id.trim() : `unit_${Date.now()}_${idx}`,
-            name: typeof u.name === 'string' && u.name.trim() ? u.name.trim() : `Custom Ad Unit ${idx + 1}`,
-            adType: allowedTypes.has(u.adType) ? u.adType : 'banner',
-            unitId: u.unitId.trim(),
-            enabled: u.enabled !== false,
-          }))
-      : (Array.isArray(current.customAdUnits) ? current.customAdUnits : []);
+    let customAdUnits = Array.isArray(current.customAdUnits) ? current.customAdUnits : [];
+    const hasCustomUnitsUpdate = incoming.customAdUnits !== undefined;
+    if (hasCustomUnitsUpdate) {
+      if (!Array.isArray(incoming.customAdUnits)) {
+        throw validationError('customAdUnits must be an array.');
+      }
+      if (incoming.customAdUnits.length > 50) {
+        throw validationError('customAdUnits cannot exceed 50 entries.');
+      }
+      customAdUnits = incoming.customAdUnits.map((u: any, idx: number) => {
+        if (!u || typeof u !== 'object' || Array.isArray(u)) {
+          throw validationError(`customAdUnits[${idx}] must be an object.`);
+        }
+        if (typeof u.unitId !== 'string' || !unitIdPattern.test(u.unitId.trim())) {
+          throw validationError(`customAdUnits[${idx}].unitId must be a valid AdMob ad unit ID.`);
+        }
+        const adType = typeof u.adType === 'string' && allowedTypes.has(u.adType) ? u.adType : null;
+        if (!adType) {
+          throw validationError(`customAdUnits[${idx}].adType is invalid.`);
+        }
+        return {
+          id: typeof u.id === 'string' && u.id.trim() ? u.id.trim().slice(0, 64) : `unit_${Date.now()}_${idx}`,
+          name: typeof u.name === 'string' && u.name.trim() ? u.name.trim().slice(0, 80) : `Custom Ad Unit ${idx + 1}`,
+          adType,
+          unitId: u.unitId.trim(),
+          enabled: u.enabled !== false,
+        };
+      });
+    }
 
-    const hasCustomUnitsUpdate = Array.isArray(incoming.customAdUnits);
+    let nextTheme = current.theme;
+    if (incoming.theme !== undefined) {
+      if (!incoming.theme || typeof incoming.theme !== 'object' || Array.isArray(incoming.theme)) {
+        throw validationError('theme must be an object.');
+      }
+      for (const tk of Object.keys(incoming.theme)) {
+        if (!Object.hasOwn(incoming.theme, tk)) continue;
+        if (!ALLOWED_THEME_KEYS.has(tk)) {
+          throw validationError(`Unsupported AdMob theme key: "${tk}".`);
+        }
+      }
+      const t = incoming.theme;
+      if (t.primaryColor !== undefined && (typeof t.primaryColor !== 'string' || !hexColorPattern.test(t.primaryColor.trim()))) {
+        throw validationError('theme.primaryColor must be a hex color.');
+      }
+      if (t.secondaryColor !== undefined && (typeof t.secondaryColor !== 'string' || !hexColorPattern.test(t.secondaryColor.trim()))) {
+        throw validationError('theme.secondaryColor must be a hex color.');
+      }
+      if (t.fontFamily !== undefined && !['modern', 'classic', 'rounded'].includes(t.fontFamily)) {
+        throw validationError('theme.fontFamily is invalid.');
+      }
+      if (t.layoutType !== undefined && !['reels', 'grid', 'list'].includes(t.layoutType)) {
+        throw validationError('theme.layoutType is invalid.');
+      }
+      if (t.iconStyle !== undefined && !['outline', 'filled', 'duotone'].includes(t.iconStyle)) {
+        throw validationError('theme.iconStyle is invalid.');
+      }
+      if (t.cameraEngine !== undefined && !['expo', 'vision'].includes(t.cameraEngine)) {
+        throw validationError('theme.cameraEngine is invalid.');
+      }
+      if (t.isDarkMode !== undefined && typeof t.isDarkMode !== 'boolean') {
+        throw validationError('theme.isDarkMode must be a boolean.');
+      }
+      if (t.borderRadius !== undefined) {
+        const br = Number(t.borderRadius);
+        if (!Number.isFinite(br) || br < 0 || br > 64) {
+          throw validationError('theme.borderRadius must be between 0 and 64.');
+        }
+      }
+      nextTheme = {
+        ...(current.theme || {}),
+        ...(t.primaryColor !== undefined ? { primaryColor: t.primaryColor.trim() } : {}),
+        ...(t.secondaryColor !== undefined ? { secondaryColor: t.secondaryColor.trim() } : {}),
+        ...(t.fontFamily !== undefined ? { fontFamily: t.fontFamily } : {}),
+        ...(t.layoutType !== undefined ? { layoutType: t.layoutType } : {}),
+        ...(t.iconStyle !== undefined ? { iconStyle: t.iconStyle } : {}),
+        ...(t.cameraEngine !== undefined ? { cameraEngine: t.cameraEngine } : {}),
+        ...(t.isDarkMode !== undefined ? { isDarkMode: t.isDarkMode } : {}),
+        ...(t.borderRadius !== undefined ? { borderRadius: Math.floor(Number(t.borderRadius)) } : {}),
+      } as any;
+    }
+
     const firstEnabledUnit = (type: string) =>
       customAdUnits.find((u: any) => u.adType === type && u.enabled)?.unitId || '';
 
+    const boolKeys = [
+      'isAdMobEnabled',
+      'isMonetizationEnabled',
+      'testMode',
+      'isVideoCallingEnabled',
+      'isAudioCallingEnabled',
+      'isVirtualGiftingEnabled',
+      'isBadgesEnabled',
+      'isSubscriptionsEnabled',
+      'isStarsEnabled',
+      'isPremiumGoldEnabled',
+      'isVerificationEnabled',
+      'isLiveStreamingEnabled',
+      'isReferralEnabled',
+      'isCoinStoreEnabled',
+      'isMaintenanceMode',
+      'isUploadAllowed',
+      'forceUpdate',
+    ] as const;
+
+    const validatedBools: Record<string, boolean> = {};
+    for (const bk of boolKeys) {
+      const bVal = validateBooleanField(bk);
+      if (bVal !== undefined) validatedBools[bk] = bVal;
+    }
+
+    const minWithdrawalAmount = validateBoundedNumber('minWithdrawalAmount', 0, 1_000_000);
+    const earningRatePer1000Views = validateBoundedNumber('earningRatePer1000Views', 0, 100_000);
+    const rewardViewsTarget = validateBoundedNumber('rewardViewsTarget', 1, 10_000_000, true);
+    const rewardAmount = validateBoundedNumber('rewardAmount', 0, 100_000);
+
     this.data.admob_config = {
       ...current,
-      ...incoming,
-      appId: cleanStr(incoming.appId, current.appId),
-      bannerAdUnitId: hasCustomUnitsUpdate && incoming.bannerAdUnitId === undefined
+      ...validatedBools,
+      ...(minWithdrawalAmount !== undefined ? { minWithdrawalAmount } : {}),
+      ...(earningRatePer1000Views !== undefined ? { earningRatePer1000Views } : {}),
+      ...(rewardViewsTarget !== undefined ? { rewardViewsTarget } : {}),
+      ...(rewardAmount !== undefined ? { rewardAmount } : {}),
+      ...(validatedAnnouncement !== undefined ? { announcementText: validatedAnnouncement } : {}),
+      ...(validatedAppVersion !== undefined ? { appVersion: validatedAppVersion } : {}),
+      ...(validatedUpdateUrl !== undefined ? { updateUrl: validatedUpdateUrl } : {}),
+      appId: validatedAppId !== undefined ? validatedAppId : current.appId,
+      bannerAdUnitId: hasCustomUnitsUpdate && validatedBannerId === undefined
         ? firstEnabledUnit('banner')
-        : cleanStr(incoming.bannerAdUnitId, hasCustomUnitsUpdate ? firstEnabledUnit('banner') : current.bannerAdUnitId),
-      interstitialAdUnitId: hasCustomUnitsUpdate && incoming.interstitialAdUnitId === undefined
+        : (validatedBannerId !== undefined ? validatedBannerId : current.bannerAdUnitId),
+      interstitialAdUnitId: hasCustomUnitsUpdate && validatedInterstitialId === undefined
         ? firstEnabledUnit('interstitial')
-        : cleanStr(incoming.interstitialAdUnitId, hasCustomUnitsUpdate ? firstEnabledUnit('interstitial') : current.interstitialAdUnitId),
-      rewardedAdUnitId: hasCustomUnitsUpdate && incoming.rewardedAdUnitId === undefined
+        : (validatedInterstitialId !== undefined ? validatedInterstitialId : current.interstitialAdUnitId),
+      rewardedAdUnitId: hasCustomUnitsUpdate && validatedRewardedId === undefined
         ? firstEnabledUnit('rewarded')
-        : cleanStr(incoming.rewardedAdUnitId, hasCustomUnitsUpdate ? firstEnabledUnit('rewarded') : current.rewardedAdUnitId),
-      nativeAdUnitId: hasCustomUnitsUpdate && incoming.nativeAdUnitId === undefined
+        : (validatedRewardedId !== undefined ? validatedRewardedId : current.rewardedAdUnitId),
+      nativeAdUnitId: hasCustomUnitsUpdate && validatedNativeId === undefined
         ? firstEnabledUnit('native')
-        : cleanStr(incoming.nativeAdUnitId, hasCustomUnitsUpdate ? firstEnabledUnit('native') : current.nativeAdUnitId),
-      appOpenAdUnitId: hasCustomUnitsUpdate && incoming.appOpenAdUnitId === undefined
+        : (validatedNativeId !== undefined ? validatedNativeId : current.nativeAdUnitId),
+      appOpenAdUnitId: hasCustomUnitsUpdate && validatedAppOpenId === undefined
         ? firstEnabledUnit('app_open')
-        : cleanStr(incoming.appOpenAdUnitId, hasCustomUnitsUpdate ? firstEnabledUnit('app_open') : (current.appOpenAdUnitId || '')),
+        : (validatedAppOpenId !== undefined ? validatedAppOpenId : (current.appOpenAdUnitId || '')),
       customAdUnits,
       adFrequency,
       reelsAdFrequency: adFrequency,
-      theme: incoming.theme ? { ...(current.theme || {}), ...incoming.theme } as any : current.theme,
+      theme: nextTheme,
       updatedAt: new Date().toISOString()
     };
     this.persist();

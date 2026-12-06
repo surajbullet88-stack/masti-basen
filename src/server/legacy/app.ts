@@ -147,7 +147,8 @@ app.post(['/api/v1/admob', '/api/admob'], authenticate, requireAdmin, (req, res)
       reelsAdFrequency: updated.adFrequency || 4
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to update AdMob config' });
+    const status = Number(err?.statusCode) || 400;
+    return res.status(status).json({ success: false, error: err.message || 'Failed to update AdMob config' });
   }
 });
 
@@ -255,4 +256,14 @@ app.use((req, res, next) => {
   next();
 });
 
+// Trailing error handler (ensures Multer/validation middleware errors return structured HTTP 4xx/5xx JSON)
+app.use((err: any, _req: any, res: any, _next: any) => {
+  const status = Number(err?.statusCode || err?.status) || 400;
+  return res.status(status >= 400 && status < 600 ? status : 400).json({
+    success: false,
+    error: err?.message || 'Request validation failed'
+  });
+});
+
 export default app;
+
