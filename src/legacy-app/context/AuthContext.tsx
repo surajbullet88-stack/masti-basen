@@ -9,6 +9,7 @@ import {
   signInWithEmailAndPassword,
   updateProfile,
   sendPasswordResetEmail,
+  sendEmailVerification,
   User as FirebaseUser
 } from 'firebase/auth';
 import { User } from '../types.js';
@@ -360,11 +361,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Sign in via Firebase Email/Password, falling back to backend /api/auth/login if Firebase Email/Password is disabled
+  // Sign in via Firebase Email/Password
   const login = async (email: string, password: string): Promise<AuthActionResult> => {
     const cleanEmail = email.trim().toLowerCase();
     try {
       const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      if (!cred.user.emailVerified) {
+        await sendEmailVerification(cred.user).catch(() => {});
+        await firebaseSignOut(auth).catch(() => {});
+        return {
+          success: false,
+          error: 'Email verified nahi hai. Humne aapke Gmail par verification link bheja hai — verify karke dubara Sign In karein.'
+        };
+      }
       const idToken = await cred.user.getIdToken(true);
       return await loginWithFirebase(
         idToken,
@@ -376,29 +385,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err: any) {
       const code = err?.code || '';
       if (code === 'auth/operation-not-allowed') {
-        try {
-          const res = await fetch(apiUrl('/api/auth/login'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: cleanEmail, password })
-          });
-          const data = await parseJsonResponse(res);
-          if (res.ok && data.success && data.token && data.user) {
-            persistSession(data.token, data.user);
-            return { success: true };
-          }
-          return {
-            success: false,
-            code,
-            error: data.error || 'Firebase Email/Password enabled nahi hai. Google Sign-In ya Register tab use karein, ya Firebase Console me Email/Password enable karein.'
-          };
-        } catch (fallbackErr: any) {
-          return {
-            success: false,
-            code,
-            error: fallbackErr?.message || 'Login failed'
-          };
-        }
+        return {
+          success: false,
+          code,
+          error: 'Firebase Email/Password enabled nahi hai. Google Sign-In use karein ya Firebase Console me Email/Password enable karein.'
+        };
       }
 
       if (
@@ -418,7 +409,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Register on Firebase Auth + sync permanent user, falling back to /api/auth/register if Firebase Email/Password is disabled
+  // Register on Firebase Auth + require email verification before syncing
   const register = async (name: string, email: string, password: string): Promise<AuthActionResult> => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = name.trim() || cleanEmail.split('@')[0];
@@ -426,6 +417,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
       if (cleanName) {
         await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+      }
+      if (!cred.user.emailVerified) {
+        await sendEmailVerification(cred.user).catch(() => {});
+        await firebaseSignOut(auth).catch(() => {});
+        return {
+          success: false,
+          error: 'Account Firebase par ban gaya hai! Verification link aapke email par bhej diya gaya hai — email verify karne ke baad Sign In karein.'
+        };
       }
       const idToken = await cred.user.getIdToken(true);
       return await loginWithFirebase(
@@ -444,29 +443,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
       if (code === 'auth/operation-not-allowed') {
-        try {
-          const res = await fetch(apiUrl('/api/auth/register'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: cleanName, email: cleanEmail, password })
-          });
-          const data = await parseJsonResponse(res);
-          if (res.ok && data.success && data.token && data.user) {
-            persistSession(data.token, data.user);
-            return { success: true };
-          }
-          return {
-            success: false,
-            code,
-            error: data.error || 'Could not create account.'
-          };
-        } catch (fallbackErr: any) {
-          return {
-            success: false,
-            code,
-            error: fallbackErr?.message || 'Registration failed'
-          };
-        }
+        return {
+          success: false,
+          code,
+          error: 'Firebase Email/Password enabled nahi hai. Google Sign-In use karein.'
+        };
       }
       return { success: false, code, error: err?.message || 'Registration failed' };
     }
