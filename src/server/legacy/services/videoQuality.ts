@@ -535,9 +535,8 @@ export async function verifyAndSaveQualityMp4(
   } finally {
     input.dispose();
   }
-  const ext = path.extname(item.storedName || '');
-  const baseName = path.basename(item.storedName || item.id, ext);
-  const name = `qualities/${baseName}_${quality}.mp4`;
+  const baseId = String(item?.id || 'media').replace(/[^a-zA-Z0-9._-]/g, '_') || 'media';
+  const name = `qualities/${baseId}_${quality}.mp4`;
   await saveUpload(name, file, 'video/mp4');
   return { ok: true, storedName: name, size: file.size, width: dimensions.width, height: dimensions.height };
 }
@@ -605,9 +604,8 @@ export async function saveHlsVariantAssets(
     return { ok: false, status: 400, error: 'HLS playlist references a segment that was not uploaded' };
   }
 
-  const ext = path.extname(item.storedName || '');
-  const baseName = path.basename(item.storedName || item.id, ext).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const dirKey = `hls/${baseName}/${quality}`;
+  const baseId = String(item?.id || 'media').replace(/[^a-zA-Z0-9._-]/g, '_') || 'media';
+  const dirKey = `hls/${baseId}/${quality}`;
 
   const savedSegmentKeys: string[] = [];
   let totalSize = 0;

@@ -142,9 +142,9 @@ describe('validateRemoteMediaUrl & URL upload endpoints', () => {
     }
   });
 
-  it('uploads a valid video URL via POST /api/v1/media/upload and persists metadata, folder, and tags', async () => {
+  it('uploads a valid video URL via POST /api/v1/media/upload without triggering outbound fetch for non-admin and persists metadata', async () => {
     await withIsolatedDb(async () => {
-      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(null, {
           status: 200,
           headers: {
@@ -161,6 +161,7 @@ describe('validateRemoteMediaUrl & URL upload endpoints', () => {
         { Authorization: `Bearer ${token}` },
         {
           videoUrl: 'https://cdn.example.com/reels/summer_vibe.mp4',
+          fileSize: 424242,
           title: 'Summer Vibe #dance',
           caption: 'Beach sunset @friend',
           tags: 'dance,summer',
@@ -172,6 +173,7 @@ describe('validateRemoteMediaUrl & URL upload endpoints', () => {
         }
       );
 
+      expect(fetchSpy).not.toHaveBeenCalled();
       expect(res.status).toBe(201);
       expect(res.body?.success).toBe(true);
       expect(res.body?.url).toBe('https://cdn.example.com/reels/summer_vibe.mp4');

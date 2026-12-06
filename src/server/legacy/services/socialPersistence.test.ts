@@ -396,7 +396,8 @@ describe('social action persistence after reopening', () => {
       db.purgeAllFakeUsersAndMedia();
       const owner = db.findUserByEmail('rajkalikumar8789@gmail.com');
       expect(owner).toBeDefined();
-      expect(db.findUserByApiKey('mb_live_rajkali_8789_7b31a6fe89d24643')?.id).toBe(owner!.id);
+      expect(owner!.apiKey).toMatch(/^mb_live_/);
+      expect(db.findUserByApiKey(owner!.apiKey!)?.id).toBe(owner!.id);
 
       // Creator uploads video with firebaseUid + email resolved via unified actor resolver
       const creatorActor = db.resolveOrSyncActor({
@@ -430,7 +431,7 @@ describe('social action persistence after reopening', () => {
       expect(uploaded.viewsCount).toBe(0);
 
       // Masti Video sends actions using aliases (firebaseUid / email / canonical ID)
-      const masterHeaders = { 'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643' };
+      const masterHeaders = { 'x-api-key': owner!.apiKey! };
       await callApp('POST', '/api/v1/social/view', masterHeaders, { mediaId: uploaded.id, viewerId: 'fb_viewer_888' });
       await callApp('POST', '/api/v1/social/like', masterHeaders, { mediaId: uploaded.id, userId: 'fb_viewer_888', userName: 'Real Fan' });
       await callApp('POST', '/api/v1/social/comment', masterHeaders, { mediaId: uploaded.id, userId: 'fan.real@example.com', userName: 'Real Fan', comment: 'Mast video!' });
@@ -500,7 +501,9 @@ describe('social action persistence after reopening', () => {
   it('prevents follower counts from dropping (e.g. 19 -> 1) when real follows are toggled and enriches follower lists', async () => {
     const previousState = JSON.parse(JSON.stringify(db.__snapshot()));
     try {
-      const masterHeaders = { 'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643' };
+      db.purgeAllFakeUsersAndMedia();
+      const owner = db.findUserByEmail('rajkalikumar8789@gmail.com');
+      const masterHeaders = { 'x-api-key': owner!.apiKey! };
 
       // 1. User starts with 19 external baseline followers (e.g. legacy Masti Video baseline)
       const syncedBase = db.syncUserFromApp({
