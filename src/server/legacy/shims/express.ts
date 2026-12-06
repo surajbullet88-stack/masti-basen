@@ -159,9 +159,20 @@ export function createRes() {
       return res.end(b);
     },
     redirect(a: any, b?: any) {
-      const url = typeof a === "number" ? b : a;
+      const rawUrl = String(typeof a === "number" ? b : a || "").trim();
+      if (
+        !rawUrl ||
+        /[\r\n]/.test(rawUrl) ||
+        !rawUrl.startsWith("/") ||
+        rawUrl.startsWith("//") ||
+        rawUrl.startsWith("/\\")
+      ) {
+        res.statusCode = 400;
+        if (!res.headers.has("Content-Type")) res.setHeader("Content-Type", "application/json");
+        return res.end(JSON.stringify({ success: false, error: "Blocked unsafe redirect target" }));
+      }
       res.statusCode = typeof a === "number" ? a : 302;
-      res.setHeader("Location", url);
+      res.setHeader("Location", rawUrl);
       return res.end();
     },
     sendFile() { res.statusCode = 404; return res.end("Not found"); },

@@ -1,4 +1,11 @@
-import { MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES } from "../services/uploadSafety";
+import {
+  isSupportedServeKey,
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  sanitizeUploadFilename,
+  validateUploadedFileBytes,
+} from "../services/uploadSafety";
+import { normalizeStorageKey } from "../services/videoQuality";
 
 // Multer-compatible middleware: reads multipart files from the request and saves them to storage.
 export type FileFilterCallback = (err: any, accept?: boolean) => void;
@@ -48,16 +55,25 @@ function multer(opts: Opts = {}) {
             if (res.err) return next(res.err);
             if (!res.ok) continue;
           }
-          let name = `${Date.now()}_${file.originalname}`;
+          let name = sanitizeUploadFilename(file.originalname, "mb");
           if (opts.storage?.filename) {
             name = await new Promise<string>((r, j) =>
               opts.storage.filename(req, file, (e: any, n: string) => (e ? j(e) : r(n))),
             );
           }
-          await req._saveUpload(name, f, file.mimetype);
-          file.filename = name;
-          file.destination = "/uploads";
-          file.path = `/uploads/${name}`;
+          const safeKey = normalizeStorageKey(name);
+          if (!safeKey || safeKey.includes("/") || !isSupportedServeKey(safeKey)) {
+            return next(new Error("Invalid or unsafe upload filename."));
+          }
+          const headBytes = new Uint8Array(await f.slice(0, 512).arrayBuffer());
+          const sigCheck = validateUploadedFileBytes(safeKey, headBytes);
+          if (!sigCheck.ok) {
+            return next(new Error(sigCheck.error));
+          }
+          await req._saveUpload(safeKey, f, file.mimetype);
+          file.filename = safeKey;
+          file.destination = "/tmp/mastibase-uploads";
+          file.path = `/tmp/mastibase-uploads/${safeKey}`;
           file._file = f;
           out.push(file);
         }
