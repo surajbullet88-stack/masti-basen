@@ -76,7 +76,6 @@ interface DatabaseSchema {
   creator_challenge_progress: CreatorChallengeProgress[];
   challenge_view_events: ChallengeViewEvent[];
   wallet_transactions: WalletTransaction[];
-  view_earning_claims: Array<{ mediaId: string; viewerId: string; claimedAt: string }>;
   revoked_api_keys?: string[];
   admob_config?: AdMobConfig;
 }
@@ -103,7 +102,6 @@ class Database {
     creator_challenge_progress: [],
     challenge_view_events: [],
     wallet_transactions: [],
-    view_earning_claims: [],
     revoked_api_keys: [],
     admob_config: {
       appId: 'ca-app-pub-3940256099942544~3347511713',
@@ -2838,9 +2836,6 @@ class Database {
       telemetry?.watchTimeSec !== undefined &&
       Number(telemetry.watchTimeSec) < 1.5;
 
-    const payout = !isPureEarlySkip && viewerId
-      ? this.creditViewEarnings(media, String(viewerId))
-      : { earningsEarned: 0 };
     let updatedTotalEarnings: number | undefined;
 
     if (!isPureEarlySkip) {
@@ -2881,63 +2876,8 @@ class Database {
     this.persist();
     return {
       viewsCount: media.viewsCount || 0,
-      earningsEarned: Number(payout.earningsEarned.toFixed(4)),
+      earningsEarned: 0,
       ...(updatedTotalEarnings !== undefined ? { totalEarnings: updatedTotalEarnings } : {}),
-    };
-  }
-
-  private creditViewEarnings(media: MediaFile, viewerId: string): { earningsEarned: number; totalEarnings?: number } {
-    const viewer = this.findUserByIdentifier(viewerId);
-    const owner =
-      this.findUserByIdentifier(media.userId) ||
-      (media.userEmail ? this.findUserByIdentifier(media.userEmail) : undefined);
-    if (!viewer || !owner || viewer.id === owner.id || media.mediaType !== 'video') {
-      return { earningsEarned: 0 };
-    }
-
-    const monetization = this.getMonetizationData(owner.id);
-    if (!monetization.isEnabled || !['active', 'approved'].includes(monetization.monetizationStatus)) {
-      return { earningsEarned: 0, totalEarnings: monetization.totalEarnings };
-    }
-
-    const now = Date.now();
-    const cutoff = now - 24 * 60 * 60 * 1000;
-    const claims = Array.isArray(this.data.view_earning_claims) ? this.data.view_earning_claims : [];
-    this.data.view_earning_claims = claims.filter((claim) => {
-      const claimedAt = Date.parse(claim?.claimedAt || '');
-      return Number.isFinite(claimedAt) && claimedAt >= cutoff;
-    });
-    const alreadyClaimed = this.data.view_earning_claims.some(
-      (claim) => claim.mediaId === media.id && claim.viewerId === viewer.id
-    );
-    if (alreadyClaimed) return { earningsEarned: 0, totalEarnings: monetization.totalEarnings };
-
-    const perViewEarning = monetization.perViewEarning !== undefined
-      ? Number(monetization.perViewEarning)
-      : Number((((monetization.rpm ?? 1.0) / 1000)).toFixed(6));
-    if (!Number.isFinite(perViewEarning) || perViewEarning <= 0) {
-      return { earningsEarned: 0, totalEarnings: monetization.totalEarnings };
-    }
-
-    const settings = { ...((owner as any).monetizationSettings || {}) };
-    const baseTotal = Number(settings.totalEarnings ?? monetization.totalEarnings ?? 0);
-    settings.totalEarnings = Number((baseTotal + perViewEarning).toFixed(6));
-    if (settings.walletBalance !== undefined && settings.walletBalance !== null) {
-      settings.walletBalance = Number((Number(settings.walletBalance || 0) + perViewEarning).toFixed(6));
-    }
-    (owner as any).monetizationSettings = settings;
-    owner.updatedAt = new Date().toISOString();
-    this.data.view_earning_claims.push({
-      mediaId: media.id,
-      viewerId: viewer.id,
-      claimedAt: new Date(now).toISOString(),
-    });
-    if (this.data.view_earning_claims.length > 50000) {
-      this.data.view_earning_claims = this.data.view_earning_claims.slice(-50000);
-    }
-    return {
-      earningsEarned: Number(perViewEarning.toFixed(4)),
-      totalEarnings: this.getMonetizationData(owner.id).totalEarnings,
     };
   }
 

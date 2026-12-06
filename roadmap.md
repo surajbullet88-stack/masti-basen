@@ -1,6 +1,6 @@
 # Tasks
 - [x] Fix 14 selected security findings across recovery, request authorization, private media, payout administration, table access, and upload validation; tests and database grants verified.
-- [ ] Resolve client-reported view earnings. Blocked: owner confirmation is needed before disabling the existing earnings flow or requiring a different verified event source.
+- [x] Resolve client-reported view earnings. Views remain counted, automatic per-view credits are removed, and manual admin credits remain available; focused security tests passed.
 - [x] Restore the missing HLS route; browser uploads now save HLS with MP4 variants, and feeds, playback, and preloading expose HLS only when saved segments exist; route and fallback tests pass (18).
 - [x] Replace technical “no quality file” playback errors with clear Hindi wording; confirmed the 392×745 preview renders and the health endpoint responds.
 - [x] Show failed quality generation as incomplete and retry against the saved video without uploading a duplicate original.

@@ -433,7 +433,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
     });
   });
 
-  it('supports admin bulk Monetize ON/OFF & exact Reel Pay Reward views-to-rupees earning rate', async () => {
+  it('supports admin bulk Monetize settings while keeping view credits manual', async () => {
     await withIsolatedDb(async () => {
       // Non-admin caller blocked from bulk monetization route
       const forbiddenRes = await invoke('POST', '/api/admin/users/bulk-monetization', {
@@ -442,7 +442,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       });
       expect(forbiddenRes.status).toBe(403);
 
-      // Admin applies exact Reel Pay rate: 100 views = ₹10 (₹0.10 per view) across all users in 1 click
+      // Admin can retain the displayed rate settings without automatic wallet credits.
       const bulkRateRes = await invoke('POST', '/api/admin/users/bulk-monetization', {
         headers: { authorization: `Bearer ${adminBearer()}` },
         body: {
@@ -486,7 +486,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         isOriginal: true,
       });
 
-      // 5 views for Creator A -> exact ₹0.50 added (100 -> 100.50, zero 15% cut)
+      // Five views remain visible in metrics but do not change payable earnings.
       for (let i = 0; i < 5; i++) {
         const viewer = db.createUser({
           name: `Viewer ${i}`,
@@ -499,8 +499,9 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       const monA = db.getMonetizationData(CREATOR_A_ID);
       expect(monA.rewardViewsTarget).toBe(100);
       expect(monA.rewardAmount).toBe(10);
-      expect(monA.totalEarnings).toBeCloseTo(100.5, 2);
-      expect(monA.walletBalance).toBeCloseTo(100.5, 2);
+      expect(db.getMediaById(vidA.id)?.viewsCount).toBe(5);
+      expect(monA.totalEarnings).toBe(100);
+      expect(monA.walletBalance).toBe(100);
 
       // Admin selects Creator B only and turns Monetize OFF in bulk endpoint
       const disableB = await invoke('POST', '/api/admin/users/bulk-monetization', {
@@ -514,7 +515,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(disableB.status).toBe(200);
       expect(disableB.body.updatedCount).toBe(1);
 
-      // Views on Creator B's video while Monetize OFF earn ₹0
+      // Views on Creator B's video are also counted without automatic earnings.
       for (let i = 0; i < 5; i++) {
         db.recordMediaView(vidB.id, `viewer_b_${i}`);
       }

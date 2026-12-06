@@ -389,10 +389,12 @@ describe('Full Security Hardening Verification Suite', () => {
     });
   });
 
-  it('prevents unearned earnings from anonymous, self, or duplicate views and locks /monetization/earn to admins', async () => {
+  it('records video views without automatic credits and preserves explicit admin earnings credits', async () => {
     await withIsolatedDb(async () => {
+      const tokenAdmin = signUserToken({ id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' });
       const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
       const tokenB = signUserToken({ id: USER_B_ID, email: USER_B_EMAIL, role: 'user' });
+      const authAdmin = { Authorization: `Bearer ${tokenAdmin}` };
 
       // Direct earn routes forbidden for non-admin
       expect((await callApp('POST', '/api/v1/social/monetization/earn', { Authorization: `Bearer ${tokenA}` }, { amount: 5000 })).status).toBe(403);
@@ -403,27 +405,32 @@ describe('Full Security Hardening Verification Suite', () => {
       expect(anonView.status).toBe(401);
       expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
 
-      // Owner self-view earns 0
+      // Views from every supported endpoint update view counts but never creator earnings.
       const selfView = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenA}` }, { mediaId: 'med_pub_a' });
       expect(selfView.status).toBe(200);
       expect(selfView.body.earningsEarned).toBe(0);
 
-      // Valid third-party viewer earns once, duplicate view within 24h earns 0
       const validView1 = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
       expect(validView1.status).toBe(200);
-      expect(validView1.body.earningsEarned).toBe(1.5);
-      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(501.5);
+      expect(validView1.body.earningsEarned).toBe(0);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
 
-      const dupView2 = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
-      expect(dupView2.status).toBe(200);
-      expect(dupView2.body.earningsEarned).toBe(0);
-      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(501.5);
+      const videosView = await callApp('POST', '/api/videos/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
+      expect(videosView.status).toBe(200);
+      expect(videosView.body.earningsEarned).toBe(0);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
 
-      // The repeat claim remains blocked after the shared state is reloaded.
+      const socialVideoView = await callApp('POST', '/api/videos/social/videos/med_pub_a/view', { Authorization: `Bearer ${tokenB}` });
+      expect(socialVideoView.status).toBe(200);
+      expect(socialVideoView.body.earningsEarned).toBe(0);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
+
+      // Reloading persisted state cannot restore automatic per-view credits.
       db.__hydrate(db.__snapshot());
-      const dupAfterReload = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
-      expect(dupAfterReload.status).toBe(200);
-      expect(dupAfterReload.body.earningsEarned).toBe(0);
+      const afterReload = await callApp('POST', '/api/v1/social/view', { Authorization: `Bearer ${tokenB}` }, { mediaId: 'med_pub_a' });
+      expect(afterReload.status).toBe(200);
+      expect(afterReload.body.earningsEarned).toBe(0);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
 
       // A regular viewer cannot use a caller-supplied ID to impersonate the creator.
       const tokenC = signUserToken({ id: USER_C_ID, email: USER_C_EMAIL, role: 'user' });
@@ -431,8 +438,17 @@ describe('Full Security Hardening Verification Suite', () => {
         Authorization: `Bearer ${tokenC}`,
       }, { mediaId: 'med_pub_a', viewerId: USER_A_ID });
       expect(spoofedViewer.status).toBe(200);
-      expect(spoofedViewer.body.earningsEarned).toBe(1.5);
-      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(503);
+      expect(spoofedViewer.body.earningsEarned).toBe(0);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(500);
+
+      // The owner can still add earnings manually through the admin-only route.
+      const manualCredit = await callApp('POST', '/api/v1/social/monetization/earn', authAdmin, {
+        targetUserId: USER_A_ID,
+        amount: 2.5,
+      });
+      expect(manualCredit.status).toBe(200);
+      expect(manualCredit.body.credited).toBe(2.5);
+      expect(db.getMonetizationData(USER_A_ID).walletBalance).toBe(502.5);
     });
   });
 
