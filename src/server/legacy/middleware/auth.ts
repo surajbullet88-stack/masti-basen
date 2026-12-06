@@ -7,7 +7,6 @@ import { db } from '../db';
 import { User } from '@/legacy-app/types';
 import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
-const LOCAL_JWT_SECRET_FILE = '/tmp/mastibase_jwt_secret';
 let cachedJwtSecret: string | null = null;
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -47,49 +46,9 @@ export function getJwtSecret(): string {
     return cachedJwtSecret;
   }
 
-  // Local Node fallback: lazily persist secret in /tmp if node:fs is available
-  let nodeFs: any = null;
-  try {
-    const getBuiltin = (process as any)?.getBuiltinModule;
-    if (typeof getBuiltin === 'function') {
-      nodeFs = getBuiltin('node:fs');
-    }
-  } catch {
-    nodeFs = null;
-  }
-
-  if (nodeFs) {
-    try {
-      if (nodeFs.existsSync(LOCAL_JWT_SECRET_FILE)) {
-        const saved = String(nodeFs.readFileSync(LOCAL_JWT_SECRET_FILE, 'utf-8') || '').trim();
-        if (saved) {
-          cachedJwtSecret = saved;
-          return saved;
-        }
-      }
-    } catch {
-      // Ignore read errors
-    }
-  }
-
   const randomBytes = new Uint8Array(32);
-  try {
-    globalThis.crypto.getRandomValues(randomBytes);
-  } catch {
-    for (let i = 0; i < randomBytes.length; i++) {
-      randomBytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
+  globalThis.crypto.getRandomValues(randomBytes);
   const generated = bytesToHex(randomBytes);
-
-  if (nodeFs) {
-    try {
-      nodeFs.writeFileSync(LOCAL_JWT_SECRET_FILE, generated, { mode: 0o600 });
-    } catch {
-      // Ignore write errors in read-only environments
-    }
-  }
-
   cachedJwtSecret = generated;
   return generated;
 }
@@ -234,7 +193,50 @@ export interface AuthenticatedRequest extends Request {
   authMethod?: 'apiKey' | 'bearer';
 }
 
-// Helper to resolve user from token (verified internal JWT, verified Firebase ID token, or registered API key)
+export function isCloudAuthToken(token: string): boolean {
+  const supabaseUrl = process.env['SUPABASE_URL']?.replace(/\/+$/, '');
+  const payloadSegment = token.split('.')[1];
+  if (!supabaseUrl || !payloadSegment) return false;
+  try {
+    const base64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
+    const payload = JSON.parse(decoded) as { iss?: unknown };
+    return payload.iss === `${supabaseUrl}/auth/v1`;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCloudAuthUser(token: string): Promise<User | undefined> {
+  const { supabaseAdmin } = await import('@/integrations/supabase/client.server');
+  const { data, error } = await supabaseAdmin.auth.getUser(token);
+  const authUser = data.user;
+  if (error || !authUser?.email || !(authUser.email_confirmed_at || authUser.confirmed_at)) return undefined;
+
+  const displayName = typeof authUser.user_metadata?.name === 'string'
+    ? authUser.user_metadata.name
+    : typeof authUser.user_metadata?.full_name === 'string'
+      ? authUser.user_metadata.full_name
+      : undefined;
+  const avatarUrl = typeof authUser.user_metadata?.avatar_url === 'string'
+    ? authUser.user_metadata.avatar_url
+    : undefined;
+  const legacyUser = db.findOrCreateUserByEmail(authUser.email, displayName, avatarUrl);
+  const linkedUser = db.__linkAuthUser(legacyUser.id, authUser.id);
+  if (!linkedUser) return undefined;
+
+  const { data: roleRow, error: roleError } = await supabaseAdmin
+    .from('user_roles')
+    .select('role')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+  linkedUser.role = !roleError && roleRow?.role === 'admin' ? 'admin' : 'user';
+  linkedUser.isVerified = true;
+  linkedUser.authProvider = authUser.app_metadata?.provider === 'google' ? 'google' : 'email';
+  return linkedUser;
+}
+
+// Resolve hosted accounts first, then retain verified external API credentials.
 export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | undefined> {
   if (!tokenOrKey || typeof tokenOrKey !== 'string') return undefined;
 
@@ -245,7 +247,18 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
     return undefined;
   }
 
-  // 2. Try verifying as internal MastiBase JWT
+  // 2. Verify a hosted account token and map its verified email to the existing app identity.
+  if (isCloudAuthToken(tokenOrKey)) {
+    try {
+      const user = await resolveCloudAuthUser(tokenOrKey);
+      if (user) return user;
+    } catch {
+      // Do not treat an invalid hosted token as an external account token.
+      return undefined;
+    }
+  }
+
+  // 3. Try verifying as an internal MastiBase JWT.
   try {
     const decoded = jwt.verify(tokenOrKey, getJwtSecret()) as { id?: string; email?: string; firebaseUid?: string };
     if (decoded?.id) {
@@ -264,7 +277,7 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
     // Not signed by our internal JWT secret; continue to Firebase ID token verification
   }
 
-  // 3. Cryptographically verify Firebase ID Token via RS256 + Google JWKs
+  // 4. Cryptographically verify Firebase ID Token via RS256 + Google JWKs for companion apps.
   try {
     const payload = await verifyFirebaseIdToken(tokenOrKey);
     const firebaseUid = (payload.user_id || payload.sub) as string | undefined;
@@ -292,11 +305,23 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
 
 export const authenticate = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
-    // 1. Check x-api-key header or query param (strict lookup only)
     const apiKey =
       (req.headers['x-api-key'] as string) ||
       (req.query.apiKey as string) ||
       (req.query.api_key as string);
+    const authHeader = req.headers.authorization;
+
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      const user = await resolveUserFromAuth(token);
+      if (user) {
+        req.user = user;
+        const matchingAdminKey = apiKey && db.findUserByApiKey(String(apiKey).trim());
+        const bearerIsApiKey = token.startsWith('mb_live_') || token.startsWith('mb_');
+        req.authMethod = bearerIsApiKey || (matchingAdminKey?.id === user.id && user.role === 'admin') ? 'apiKey' : 'bearer';
+        return next();
+      }
+    }
 
     if (apiKey && typeof apiKey === 'string') {
       const user = db.findUserByApiKey(apiKey.trim());
@@ -307,28 +332,10 @@ export const authenticate = async (req: AuthenticatedRequest, res: Response, nex
       }
     }
 
-    // 2. Check Authorization Bearer token (supports verified Firebase ID tokens, MastiBase JWTs, or exact DB API keys)
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        success: false,
-        error: 'Authentication required. Please sign in or provide a valid API Key.'
-      });
-    }
-
-    const token = authHeader.split(' ')[1];
-    const user = await resolveUserFromAuth(token);
-
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        error: 'Invalid or expired authentication token / API Key.'
-      });
-    }
-
-    req.user = user;
-    req.authMethod = (token.startsWith('mb_live_') || token.startsWith('mb_')) ? 'apiKey' : 'bearer';
-    return next();
+    return res.status(401).json({
+      success: false,
+      error: 'Authentication required. Please sign in or provide a valid API Key.'
+    });
   } catch {
     return res.status(401).json({
       success: false,
@@ -344,22 +351,24 @@ export const optionalAuth = async (req: AuthenticatedRequest, _res: Response, ne
       (req.query.apiKey as string) ||
       (req.query.api_key as string);
 
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      const user = await resolveUserFromAuth(token);
+      if (user) {
+        req.user = user;
+        const matchingAdminKey = apiKey && db.findUserByApiKey(String(apiKey).trim());
+        const bearerIsApiKey = token.startsWith('mb_live_') || token.startsWith('mb_');
+        req.authMethod = bearerIsApiKey || (matchingAdminKey?.id === user.id && user.role === 'admin') ? 'apiKey' : 'bearer';
+        return next();
+      }
+    }
+
     if (apiKey && typeof apiKey === 'string') {
       const user = db.findUserByApiKey(apiKey.trim());
       if (user) {
         req.user = user;
         req.authMethod = 'apiKey';
-        return next();
-      }
-    }
-
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split(' ')[1];
-      const user = await resolveUserFromAuth(token);
-      if (user) {
-        req.user = user;
-        req.authMethod = (token.startsWith('mb_live_') || token.startsWith('mb_')) ? 'apiKey' : 'bearer';
       }
     }
   } catch {
