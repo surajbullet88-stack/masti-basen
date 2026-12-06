@@ -1,6 +1,12 @@
 // @ts-nocheck
 import path from 'pathe';
 import { MediaFile, VideoQualityOption, VideoQualityLevel } from '@/legacy-app/types';
+import {
+  MAX_HLS_PLAYLIST_BYTES,
+  MAX_HLS_SEGMENT_BYTES,
+  MAX_HLS_SEGMENTS_COUNT,
+  MAX_HLS_TOTAL_BYTES,
+} from './uploadSafety';
 
 export const REAL_QUALITY_LEVELS = ['260p', '360p', '460p', '720p', '1080p'] as const;
 
@@ -573,8 +579,25 @@ export async function saveHlsVariantAssets(
   if (!playlistText || !playlistText.includes('#EXTM3U')) {
     return { ok: false, status: 400, error: 'Invalid or empty HLS playlist (#EXTM3U missing)' };
   }
+  if (Buffer.byteLength(playlistText, 'utf-8') > MAX_HLS_PLAYLIST_BYTES) {
+    return { ok: false, status: 413, error: 'HLS playlist exceeds maximum allowed size (512 KB)' };
+  }
   if (!segments || segments.length === 0) {
     return { ok: false, status: 400, error: 'HLS segments missing' };
+  }
+  if (segments.length > MAX_HLS_SEGMENTS_COUNT) {
+    return { ok: false, status: 400, error: `Too many HLS segments (maximum ${MAX_HLS_SEGMENTS_COUNT})` };
+  }
+  let incomingTotalBytes = 0;
+  for (const seg of segments) {
+    const segLen = seg?.bytes?.byteLength ?? 0;
+    if (segLen > MAX_HLS_SEGMENT_BYTES) {
+      return { ok: false, status: 413, error: 'HLS segment exceeds maximum allowed size (16 MB)' };
+    }
+    incomingTotalBytes += segLen;
+    if (incomingTotalBytes > MAX_HLS_TOTAL_BYTES) {
+      return { ok: false, status: 413, error: 'Total HLS upload exceeds maximum allowed size (100 MB)' };
+    }
   }
 
   const playlistReferences: string[] = [];

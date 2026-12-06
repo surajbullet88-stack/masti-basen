@@ -254,6 +254,11 @@ describe('Full Security Hardening Verification Suite', () => {
         );
         expect(tamperedToken.status).toBe(403);
 
+        const tamperedTokenV1 = await handleLegacy(
+          new Request('https://test.local/uploads/priv_a_secret_test.mp4?st=9999999999.1.deadbeef')
+        );
+        expect(tamperedTokenV1.status).toBe(403);
+
         const unauthSeg = await handleLegacy(
           new Request('https://test.local/uploads/hls/med_priv_a/360p/seg_0000.ts')
         );
@@ -317,8 +322,13 @@ describe('Full Security Hardening Verification Suite', () => {
       expect((await callApp('GET', '/api/videos/social/videos/med_priv_a/comments', authB)).status).toBe(403);
       expect((await callApp('POST', '/api/v1/social/view', authB, { mediaId: 'med_priv_a' })).status).toBe(403);
 
-      // Even if User B previously saved/liked med_priv_a, private items are excluded from bookmarks & public likedMediaIds
-      const userBLikesForPublic = await callApp('GET', `/api/v1/social/likes/user/${USER_B_ID}`);
+      // Unauthenticated and cross-user access to user likes is blocked; self sees only non-private liked IDs
+      const tokenC = signUserToken({ id: USER_C_ID, email: USER_C_EMAIL, role: 'user' });
+      const authC = { Authorization: `Bearer ${tokenC}` };
+      expect((await callApp('GET', `/api/v1/social/likes/user/${USER_B_ID}`)).status).toBe(401);
+      expect((await callApp('GET', `/api/v1/social/likes/user/${USER_B_ID}`, authC)).status).toBe(403);
+
+      const userBLikesForPublic = await callApp('GET', `/api/v1/social/likes/user/${USER_B_ID}`, authB);
       expect(userBLikesForPublic.status).toBe(200);
       expect(userBLikesForPublic.body.likedMediaIds).not.toContain('med_priv_a');
 
@@ -603,12 +613,284 @@ describe('Full Security Hardening Verification Suite', () => {
       const badFreq = await callApp('POST', '/api/videos/admob', adminAuth, { adFrequency: 9999 });
       expect(badFreq.status).toBe(400);
 
+      const boolFreq = await callApp('POST', '/api/admob', adminAuth, { adFrequency: true });
+      expect(boolFreq.status).toBe(400);
+
+      const extraCustomUnitKey = await callApp('POST', '/api/admob', adminAuth, {
+        customAdUnits: [{ id: 'cu_1', name: 'Banner', adType: 'banner', unitId: 'ca-app-pub-1/2', enabled: true, extraProp: 'evil' }],
+      });
+      expect(extraCustomUnitKey.status).toBe(400);
+
+      const callerUpdatedAt = await callApp('POST', '/api/admob', adminAuth, { updatedAt: '1999-01-01T00:00:00Z' });
+      expect(callerUpdatedAt.status).toBe(400);
+
       const badUrl = await callApp('POST', '/api/admob', adminAuth, { updateUrl: 'http://127.0.0.1/evil.apk' });
       expect(badUrl.status).toBe(400);
 
       const validUpdate = await callApp('POST', '/api/admob', adminAuth, { adFrequency: 5, testMode: true });
       expect(validUpdate.status).toBe(200);
       expect(validUpdate.body.adFrequency).toBe(5);
+    });
+  });
+
+  it('requires auth and ownership on all account, follower, stats, updates, and monetization endpoints without loading full private synced profiles', async () => {
+    await withIsolatedDb(async () => {
+      const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+      const tokenB = signUserToken({ id: USER_B_ID, email: USER_B_EMAIL, role: 'user' });
+      const authA = { Authorization: `Bearer ${tokenA}` };
+      const authB = { Authorization: `Bearer ${tokenB}` };
+
+      // 1. Sensitive endpoints require authentication (401 without credentials)
+      for (const ep of [
+        '/api/download-updates',
+        '/api/v1/download-updates',
+        '/api/updated-files',
+        '/api/v1/updated-files',
+        '/api/v1/social/stats',
+        `/api/v1/social/followers/${USER_A_ID}`,
+        `/api/v1/social/following/${USER_A_ID}`,
+        `/api/v1/social/user/${USER_A_ID}/synced-profile`,
+        `/api/v1/social/monetization/${USER_A_ID}`,
+        `/api/v1/media/user/by-email/${encodeURIComponent(USER_A_EMAIL)}`,
+        '/api/v1/media/stats/overview',
+        '/api/v1/media/folders',
+        `/api/videos/social/profile/${USER_A_ID}`,
+        `/api/videos/social/users/${USER_A_ID}/followers`,
+        `/api/videos/social/users/${USER_A_ID}/following`,
+      ]) {
+        expect((await callApp('GET', ep)).status).toBe(401);
+      }
+
+      // 2. Non-admin other users receive 403 on private/admin endpoints
+      for (const ep of [
+        '/api/download-updates',
+        '/api/updated-files',
+        '/api/v1/social/stats',
+        `/api/v1/social/followers/${USER_A_ID}`,
+        `/api/v1/social/following/${USER_A_ID}`,
+        `/api/v1/social/user/${USER_A_ID}/synced-profile`,
+        `/api/v1/social/monetization/${USER_A_ID}`,
+        `/api/v1/media/user/by-email/${encodeURIComponent(USER_A_EMAIL)}`,
+        `/api/videos/social/users/${USER_A_ID}/followers`,
+        `/api/videos/social/users/${USER_A_ID}/following`,
+      ]) {
+        expect((await callApp('GET', ep, authB)).status).toBe(403);
+      }
+
+      // 3. Cross-user creator summary view uses lightweight public summary and NEVER loads getUserSyncedProfile
+      const syncedSpy = vi.spyOn(db, 'getUserSyncedProfile');
+      const pubSocialView = await callApp('GET', `/api/v1/social/user/${USER_A_ID}`, authB);
+      expect(pubSocialView.status).toBe(200);
+      expect(pubSocialView.body.data.user.email).toBeUndefined();
+      expect(pubSocialView.body.data.user.apiKey).toBeUndefined();
+      expect(pubSocialView.body.data.monetization).toBeUndefined();
+      expect(pubSocialView.body.data.uploadedMedia.some((m: any) => m.id === 'med_priv_a')).toBe(false);
+
+      const pubVideosView = await callApp('GET', `/api/videos/social/profile/${USER_A_ID}`, authB);
+      expect(pubVideosView.status).toBe(200);
+      expect(pubVideosView.body.data.user.email).toBeUndefined();
+      expect(pubVideosView.body.data.monetization).toBeUndefined();
+      expect(syncedSpy).not.toHaveBeenCalled();
+
+      // Self view succeeds
+      const selfSynced = await callApp('GET', `/api/v1/social/user/${USER_A_ID}/synced-profile`, authA);
+      expect(selfSynced.status).toBe(200);
+    });
+  });
+
+  it('invalidates old signed URLs on visibility rotation and deletes physical files when media is deleted', async () => {
+    await withIsolatedDb(async () => {
+      fs.mkdirSync(path.join(LOCAL_UPLOADS_DIR, 'hls', 'med_priv_a', '360p'), { recursive: true });
+      fs.mkdirSync(path.join(LOCAL_UPLOADS_DIR, 'qualities'), { recursive: true });
+      const privFile = path.join(LOCAL_UPLOADS_DIR, 'priv_a_secret_test.mp4');
+      const qualFile = path.join(LOCAL_UPLOADS_DIR, 'qualities', 'med_priv_a_360p.mp4');
+      const segFile = path.join(LOCAL_UPLOADS_DIR, 'hls', 'med_priv_a', '360p', 'seg_0000.ts');
+      const m3u8File = path.join(LOCAL_UPLOADS_DIR, 'hls', 'med_priv_a', '360p', 'index.m3u8');
+      fs.writeFileSync(privFile, Buffer.from('00000018ftypmp42private', 'utf-8'));
+      fs.writeFileSync(qualFile, Buffer.from('00000018ftypmp42qual', 'utf-8'));
+      fs.writeFileSync(segFile, Buffer.from('ts-seg', 'utf-8'));
+      fs.writeFileSync(m3u8File, Buffer.from('#EXTM3U\n#EXT-X-ENDLIST', 'utf-8'));
+
+      const stateFile = '/tmp/mastibase_state.json';
+      const hadState = fs.existsSync(stateFile);
+      const prevDisk = hadState ? fs.readFileSync(stateFile, 'utf-8') : null;
+      fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+      try {
+        const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+        const authA = { Authorization: `Bearer ${tokenA}` };
+
+        // Issue signed URL at tokenVersion 1
+        const detail1 = await callApp('GET', '/api/videos/med_priv_a', authA);
+        const signedUrlV1: string = detail1.body.data.videoUrl;
+        expect(signedUrlV1).toContain('?st=');
+        expect((await handleLegacy(new Request(signedUrlV1))).status).toBe(200);
+
+        // Rotating visibility (private -> public -> private) increments tokenVersion and invalidates old link
+        expect((await callApp('PUT', '/api/videos/med_priv_a', authA, { visibility: 'public' })).status).toBe(200);
+        expect((await callApp('PUT', '/api/videos/med_priv_a', authA, { visibility: 'private' })).status).toBe(200);
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        const staleAfterRotation = await handleLegacy(new Request(signedUrlV1));
+        expect(staleAfterRotation.status).toBe(403);
+
+        // Fresh signed URL at new tokenVersion works
+        const detail2 = await callApp('GET', '/api/videos/med_priv_a', authA);
+        const signedUrlV3: string = detail2.body.data.videoUrl;
+        expect((await handleLegacy(new Request(signedUrlV3))).status).toBe(200);
+
+        // Delete media -> physical files are deleted from disk and old/new signed links return 404
+        const delRes = await callApp('DELETE', '/api/v1/media/med_priv_a', authA);
+        expect(delRes.status).toBe(200);
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        expect(fs.existsSync(privFile)).toBe(false);
+        expect(fs.existsSync(qualFile)).toBe(false);
+        expect(fs.existsSync(segFile)).toBe(false);
+        expect(fs.existsSync(m3u8File)).toBe(false);
+        expect((await handleLegacy(new Request(signedUrlV3))).status).toBe(404);
+      } finally {
+        for (const f of [privFile, qualFile, segFile, m3u8File]) {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        }
+        if (prevDisk !== null) fs.writeFileSync(stateFile, prevDisk);
+        else if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
+      }
+    });
+  });
+
+  it('ignores X-Forwarded-Host header injection, blocks open external redirects, disables outbound admin HEAD probes, enforces upload magic bytes, and caps HLS segment sizes', async () => {
+    await withIsolatedDb(async () => {
+      const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+      const adminToken = signUserToken({ id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' });
+      const authA = { Authorization: `Bearer ${tokenA}` };
+      const adminAuth = { Authorization: `Bearer ${adminToken}` };
+
+      // 1. X-Forwarded-Host ignored in /api/v1/media/stream/:id and /api/auth/quick-key
+      const streamRes = await handleLegacy(
+        new Request('https://test.local/api/v1/media/stream/med_pub_a', {
+          headers: { 'x-forwarded-host': 'evil.attacker' },
+        })
+      );
+      expect(streamRes.status).toBe(302);
+      const streamLoc = streamRes.headers.get('Location') || '';
+      expect(streamLoc.startsWith('/uploads/')).toBe(true);
+      expect(streamLoc).not.toContain('evil.attacker');
+
+      const quickKeyRes = await callApp('GET', '/api/auth/quick-key', {
+        ...authA,
+        'x-forwarded-host': 'evil.attacker',
+      });
+      expect(quickKeyRes.status).toBe(200);
+      expect(quickKeyRes.body.baseUrl).not.toContain('evil.attacker');
+
+      // Unsafe protocol-relative redirect blocked directly
+      const fakeRes = createRes();
+      fakeRes.redirect('//evil.attacker/phish');
+      expect(fakeRes.statusCode).toBe(400);
+
+      // External video stream returns JSON instead of open third-party redirect
+      const extMedia = db.getMediaById('med_pub_a')!;
+      extMedia.fileUrl = 'https://cdn.example.com/reel.mp4';
+      extMedia.storedName = 'external_123_reel.mp4';
+      const extStream = await callApp('GET', '/api/v1/media/stream/med_pub_a', authA);
+      expect(extStream.status).toBe(200);
+      expect(extStream.body.external).toBe(true);
+      expect(extStream.body.streamUrl).toBe('https://cdn.example.com/reel.mp4');
+
+      // 2. Admin URL upload triggers zero outbound fetch probes
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const importRes = await callApp('POST', '/api/v1/media/upload', adminAuth, {
+        videoUrl: 'https://cdn.example.com/admin-clip.mp4',
+        title: 'Safe Import',
+      });
+      expect(importRes.status).toBe(201);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const makeMultipartRequest = (
+        url: string,
+        headers: Record<string, string>,
+        parts: Array<{ name: string; filename?: string; contentType?: string; data: Uint8Array | string }>
+      ) => {
+        const boundary = '----MastiBaseTestBoundary987654321';
+        const chunks: Buffer[] = [];
+        for (const part of parts) {
+          const disp = part.filename
+            ? `Content-Disposition: form-data; name="${part.name}"; filename="${part.filename}"\r\n`
+            : `Content-Disposition: form-data; name="${part.name}"\r\n`;
+          const ctLine = part.contentType ? `Content-Type: ${part.contentType}\r\n` : '';
+          chunks.push(Buffer.from(`--${boundary}\r\n${disp}${ctLine}\r\n`, 'utf-8'));
+          chunks.push(typeof part.data === 'string' ? Buffer.from(part.data, 'utf-8') : Buffer.from(part.data));
+          chunks.push(Buffer.from('\r\n', 'utf-8'));
+        }
+        chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf-8'));
+        return new Request(url, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+          body: Buffer.concat(chunks),
+        });
+      };
+
+      // 3. Disguised script/HTML payloads with .mp4 / .jpg extensions are rejected for invalid content/signature
+      const disguisedRes = await handleLegacy(
+        makeMultipartRequest(
+          'https://test.local/api/v1/media/upload',
+          { Authorization: `Bearer ${tokenA}` },
+          [{ name: 'file', filename: 'shell_disguised.mp4', contentType: 'video/mp4', data: '#!/bin/sh\necho pwned\n' }]
+        )
+      );
+      expect(disguisedRes.status).toBe(400);
+      expect((await disguisedRes.json()).error).toMatch(/executable|script|markup|not match/i);
+
+      const disguisedImgRes = await handleLegacy(
+        makeMultipartRequest(
+          'https://test.local/api/v1/media/upload',
+          { Authorization: `Bearer ${tokenA}` },
+          [{ name: 'file', filename: 'xss.jpg', contentType: 'image/jpeg', data: '<html><script>alert(1)</script></html>' }]
+        )
+      );
+      expect(disguisedImgRes.status).toBe(400);
+      expect((await disguisedImgRes.json()).error).toMatch(/executable|script|markup|not match/i);
+
+      // Real MP4 magic bytes succeed
+      const validMp4Bytes = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(64)]);
+      const validUpload = await handleLegacy(
+        makeMultipartRequest(
+          'https://test.local/api/v1/media/upload',
+          { Authorization: `Bearer ${tokenA}` },
+          [{ name: 'file', filename: 'valid_clip.mp4', contentType: 'video/mp4', data: validMp4Bytes }]
+        )
+      );
+      const validUploadJson = await validUpload.json();
+      expect({ status: validUpload.status, error: validUploadJson?.error }).toEqual({ status: 201, error: undefined });
+      const uploadedStored = validUploadJson?.data?.storedName;
+      if (uploadedStored) {
+        const uploadedPath = path.join(LOCAL_UPLOADS_DIR, uploadedStored);
+        if (fs.existsSync(uploadedPath)) fs.unlinkSync(uploadedPath);
+      }
+
+      // 4. Oversized HLS playlist (> 512 KB) and segment (> 16 MB) return 413
+      const bigPlaylist = '#EXTM3U\n' + '#EXTINF:2.0,\nseg_0000.ts\n'.repeat(30000);
+      const bigPlRes = await handleLegacy(
+        makeMultipartRequest(
+          'https://test.local/api/v1/media/med_pub_a/hls/360p',
+          { Authorization: `Bearer ${tokenA}` },
+          [{ name: 'playlist', filename: 'index.m3u8', contentType: 'application/vnd.apple.mpegurl', data: bigPlaylist }]
+        )
+      );
+      expect(bigPlRes.status).toBe(413);
+
+      const bigSegRes = await handleLegacy(
+        makeMultipartRequest(
+          'https://test.local/api/videos/med_pub_a/hls/360p',
+          { Authorization: `Bearer ${tokenA}` },
+          [
+            { name: 'playlist', data: '#EXTM3U\n#EXTINF:2.0,\nseg_0000.ts\n#EXT-X-ENDLIST' },
+            { name: 'seg', filename: 'seg_0000.ts', contentType: 'video/mp2t', data: new Uint8Array(17 * 1024 * 1024) },
+          ]
+        )
+      );
+      expect(bigSegRes.status).toBe(413);
     });
   });
 });
