@@ -5,22 +5,22 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1792052426696,
-      "tag": "0000_app_state",
+      "when": 1796558203172,
+      "tag": "0000_masti_app_state",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "7",
-      "when": 1796535211494,
-      "tag": "0001_revoke_public_app_state_access",
+      "when": 1796558266567,
+      "tag": "0001_private_uploads_bucket_access",
       "breakpoints": true
     },
     {
       "idx": 2,
       "version": "7",
-      "when": 1796535579035,
-      "tag": "0002_verify_legacy_api_keys_server_only",
+      "when": 1796558728978,
+      "tag": "0002_secure_user_roles",
       "breakpoints": true
     }
   ]
