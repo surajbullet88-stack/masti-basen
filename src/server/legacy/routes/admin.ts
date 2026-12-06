@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
 import jwt from '../shims/jsonwebtoken';
-import { db } from '../db';
+import { db, SELF_TARGET_ADMIN_ERROR } from '../db';
 import { AuthenticatedRequest, authenticate, requireAdmin, getJwtSecret } from '../middleware/auth';
 
 const router = Router();
@@ -194,14 +194,17 @@ router.post('/users/:id/identity', authenticate, requireAdmin, (req: Authenticat
 router.post('/users/:id/monetization', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const updated = db.updateUserMonetization(id, req.body);
+    if (db.isSelfTarget(req.user, id) || db.isSelfTarget(req.user, req.body)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
+    const updated = db.updateUserMonetization(id, req.body, req.user);
     return res.json({
       success: true,
       message: `User ${id} monetization successfully updated`,
       data: updated
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: 'Failed to update user monetization' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err?.message || 'Failed to update user monetization' });
   }
 });
 
@@ -216,6 +219,9 @@ router.post('/users/bulk-monetization', authenticate, requireAdmin, (req: Authen
 
     if (!applyToAll && (!rawIds || rawIds.length === 0)) {
       return res.status(400).json({ success: false, error: 'Select users or set applyToAll: true.' });
+    }
+    if (!applyToAll && rawIds?.some((rid: string) => db.isSelfTarget(req.user, rid))) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
     if (rawIds && rawIds.length > 1000) {
       return res.status(400).json({ success: false, error: 'Maximum 1000 users can be updated in one batch.' });
@@ -282,7 +288,7 @@ router.post('/users/bulk-monetization', authenticate, requireAdmin, (req: Authen
       message: `${result.updatedCount} user(s) updated successfully.`,
     });
   } catch (err: any) {
-    return res.status(400).json({ success: false, error: err?.message || 'Failed to bulk update monetization' });
+    return res.status(Number(err?.statusCode) || 400).json({ success: false, error: err?.message || 'Failed to bulk update monetization' });
   }
 });
 
@@ -409,6 +415,14 @@ router.post('/payouts/:id/status', authenticate, requireAdmin, (req: Authenticat
     const { id } = req.params;
     const { status, transactionRef, reason, message } = req.body; // status is 'completed' or 'rejected'
 
+    const existingPayout = db.getPayouts().find(p => p.id === id);
+    if (!existingPayout) {
+      return res.status(404).json({ success: false, error: 'Payout request not found.' });
+    }
+    if ((status === 'completed' || status === 'approved') && db.isPayoutOwnedByUser(existingPayout, req.user)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
+
     if (!status || (status !== 'completed' && status !== 'rejected')) {
       return res.status(400).json({ success: false, error: "Status must be 'completed' or 'rejected'" });
     }
@@ -417,7 +431,7 @@ router.post('/payouts/:id/status', authenticate, requireAdmin, (req: Authenticat
       ? message.trim()
       : (typeof reason === 'string' && reason.trim() ? reason.trim() : undefined);
 
-    const updated = db.updatePayoutStatus(id, status, transactionRef, noteOrReason);
+    const updated = db.updatePayoutStatus(id, status, transactionRef, noteOrReason, req.user);
     const user = db.findUserById(updated.userId);
 
     return res.json({
@@ -432,7 +446,7 @@ router.post('/payouts/:id/status', authenticate, requireAdmin, (req: Authenticat
       }
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to update payout status' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err.message || 'Failed to update payout status' });
   }
 });
 

@@ -10,6 +10,7 @@ import {
   authenticate,
   optionalAuth,
   getTrustedBaseUrl,
+  normalizeMediaBaseUrl,
   signUploadUrlPath
 } from '../middleware/auth';
 import { MediaType } from '@/legacy-app/types';
@@ -111,7 +112,7 @@ const enrichMediaItem = (item: any, req: any) => {
   const tokenVersion = Math.max(1, Number(item.tokenVersion) || 1);
   const canSeePrivateMeta = Boolean(req?.user && (req.user.role === 'admin' || req.user.id === item.userId));
 
-  let fullUrl = item.fileUrl || '';
+  let fullUrl = normalizeMediaBaseUrl(item.fileUrl || '', '');
   if (fullUrl.startsWith('/uploads/')) {
     fullUrl = signUploadUrlPath(fullUrl, isPrivate, 3600, tokenVersion, item.id);
   }
@@ -121,7 +122,7 @@ const enrichMediaItem = (item: any, req: any) => {
     fullUrl = signUploadUrlPath(fullUrl, true, 3600, tokenVersion, item.id);
   }
 
-  let posterFullUrl = item.posterUrl ? String(item.posterUrl) : '';
+  let posterFullUrl = item.posterUrl ? normalizeMediaBaseUrl(String(item.posterUrl), '') : '';
   if (posterFullUrl) {
     if (posterFullUrl.startsWith('/uploads/')) {
       posterFullUrl = signUploadUrlPath(posterFullUrl, isPrivate, 3600, tokenVersion, item.id);
@@ -703,7 +704,13 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
         error: 'Media item not found'
       });
     }
-    if (item.visibility === 'private' && req.user?.role !== 'admin' && (!req.user || item.userId !== req.user.id)) {
+    if (item.visibility === 'private' && !req.user) {
+      return res.status(401).json({
+        success: false,
+        error: 'Authentication required to access private media item'
+      });
+    }
+    if (item.visibility === 'private' && req.user?.role !== 'admin' && item.userId !== req.user?.id) {
       return res.status(403).json({
         success: false,
         error: 'Access denied: Private media item'
@@ -728,7 +735,10 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
     if (!item) {
       return res.status(404).json({ success: false, error: 'Media file not found' });
     }
-    if (item.visibility === 'private' && req.user?.role !== 'admin' && (!req.user || item.userId !== req.user.id)) {
+    if (item.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required to access private media file' });
+    }
+    if (item.visibility === 'private' && req.user?.role !== 'admin' && item.userId !== req.user?.id) {
       return res.status(403).json({ success: false, error: 'Access denied: Private media file' });
     }
 
@@ -761,8 +771,9 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
     if (quality !== 'auto') {
       return res.status(409).json({ success: false, error: 'Selected quality is not ready', quality, availableQualities: Object.keys(item.qualityFiles || {}) });
     }
-    if (item.fileUrl && !item.fileUrl.startsWith('/uploads/') && (!item.storedName || item.storedName.startsWith('external_'))) {
-      const safeExternal = validateRemoteMediaUrl(item.fileUrl);
+    const normalizedItemFileUrl = normalizeMediaBaseUrl(item.fileUrl, '');
+    if (normalizedItemFileUrl && !normalizedItemFileUrl.startsWith('/uploads/') && (!item.storedName || item.storedName.startsWith('external_'))) {
+      const safeExternal = validateRemoteMediaUrl(normalizedItemFileUrl);
       if (!safeExternal.ok) {
         return res.status(400).json({ success: false, error: safeExternal.error });
       }
@@ -776,8 +787,8 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
       }
       return res.redirect(redirectUrl);
     }
-    if (item.fileUrl && !item.fileUrl.startsWith('/uploads/')) {
-      const safeExternal = validateRemoteMediaUrl(item.fileUrl);
+    if (normalizedItemFileUrl && !normalizedItemFileUrl.startsWith('/uploads/')) {
+      const safeExternal = validateRemoteMediaUrl(normalizedItemFileUrl);
       if (!safeExternal.ok) {
         return res.status(400).json({ success: false, error: safeExternal.error });
       }

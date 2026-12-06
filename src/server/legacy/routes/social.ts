@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
-import { db } from '../db';
-import { AuthenticatedRequest, authenticate, getTrustedBaseUrl, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
+import { db, SELF_TARGET_ADMIN_ERROR } from '../db';
+import { AuthenticatedRequest, authenticate, getTrustedBaseUrl, normalizeMediaBaseUrl, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
 
 const router = Router();
@@ -19,7 +19,7 @@ const canAccessMedia = (media: any, user?: any): boolean => {
 
 const signSocialMediaUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string, tokenVersion = 1, mediaId = ''): string => {
   if (!rawUrl) return '';
-  let target = rawUrl;
+  let target = normalizeMediaBaseUrl(rawUrl, '');
   if (isPrivate && target.includes('/uploads/')) {
     target = signUploadUrlPath(target, true, 3600, tokenVersion, mediaId);
   }
@@ -1113,6 +1113,9 @@ router.post([
 ], authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
+    if (db.isSelfTarget(req.user, identifier) || db.isSelfTarget(req.user, req.body)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
     const updatePayload: Record<string, any> = { ...req.body };
     if (req.body.isEnabled !== undefined || req.body.monetizationStatus !== undefined) {
       const isEnabled = req.body.isEnabled !== undefined
@@ -1121,7 +1124,7 @@ router.post([
       updatePayload.isEnabled = isEnabled;
       updatePayload.monetizationStatus = req.body.monetizationStatus || (isEnabled ? 'active' : 'disabled');
     }
-    const updated = db.updateUserMonetization(identifier, updatePayload);
+    const updated = db.updateUserMonetization(identifier, updatePayload, req.user);
     return res.json({
       success: true,
       message: `Monetization for ${identifier} is now ${updated.isEnabled ? 'ENABLED (ACTIVE)' : 'DISABLED (AdMob-Only / Owner Earns 100%)'}`,
@@ -1130,7 +1133,7 @@ router.post([
       data: updated
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to update monetization' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err.message || 'Failed to update monetization' });
   }
 });
 
@@ -1152,12 +1155,15 @@ router.post(['/monetization/earn', '/monetization/:identifier/earn'], authentica
     if (!rawIdentifier) {
       return res.status(400).json({ success: false, error: 'A target creator is required.' });
     }
+    if (db.isSelfTarget(req.user, rawIdentifier) || db.isSelfTarget(req.user, req.body)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
     const targetUser = db.findUserByIdentifier(rawIdentifier);
     if (!targetUser) {
       return res.status(404).json({ success: false, error: 'Target creator not found.' });
     }
-    if (targetUser.id === req.user!.id) {
-      return res.status(403).json({ success: false, error: 'Administrators cannot credit their own earnings.' });
+    if (db.isSelfTarget(req.user, targetUser)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
     const targetId = targetUser.id;
 
@@ -1171,6 +1177,7 @@ router.post(['/monetization/earn', '/monetization/:identifier/earn'], authentica
       userName: req.body?.userName || req.body?.name,
       email: req.body?.email || req.body?.userEmail,
       firebaseUid: req.body?.firebaseUid || req.body?.uid,
+      actingAdmin: req.user,
     });
 
     return res.json({
@@ -1183,7 +1190,7 @@ router.post(['/monetization/earn', '/monetization/:identifier/earn'], authentica
       monetization: result.monetization,
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to credit earnings' });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err.message || 'Failed to credit earnings' });
   }
 });
 
@@ -1307,7 +1314,7 @@ router.post('/view', authenticate, (req: AuthenticatedRequest, res: Response) =>
     }
 
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(mediaId, viewerId, { durationSec: telemetry.durationSec });
+    const result = db.recordMediaView(mediaId, viewerId, telemetry);
     return res.json({
       success: true,
       viewsCount: result.viewsCount,
@@ -1334,6 +1341,9 @@ router.post('/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) =
     const media = db.getMediaById(mediaId);
     if (!media) {
       return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (media.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required: Private video' });
     }
     if (!canAccessMedia(media, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });

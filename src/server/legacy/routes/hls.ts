@@ -19,7 +19,7 @@ function getVisibleVideo(req: AuthenticatedRequest, res: Response) {
     res.status(404).json({ success: false, error: 'Video not found' });
     return null;
   }
-  if (item.visibility === 'private' && req.user?.role !== 'admin' && req.user?.id !== item.userId) {
+  if (item.visibility === 'private' && req.user?.role !== 'admin' && (!req.user || !req.user.id || req.user.id !== item.userId)) {
     res.status(403).json({ success: false, error: 'Access denied: Private video' });
     return null;
   }

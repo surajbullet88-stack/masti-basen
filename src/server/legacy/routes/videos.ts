@@ -4,8 +4,8 @@ import multer from '../shims/multer';
 import path from 'pathe';
 import fs from '../shims/fs';
 import { v4 as uuidv4 } from 'uuid';
-import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, getTrustedBaseUrl, signUploadUrlPath } from '../middleware/auth';
+import { db, SELF_TARGET_ADMIN_ERROR } from '../db';
+import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, getTrustedBaseUrl, normalizeMediaBaseUrl, signUploadUrlPath } from '../middleware/auth';
 import {
   buildQualityOptions,
   buildAdaptiveStreamMeta,
@@ -37,11 +37,11 @@ const canAccessMedia = (media: any, user?: any): boolean => {
 
 const signItemUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string, tokenVersion = 1, mediaId = ''): string => {
   if (!rawUrl) return '';
-  let target = rawUrl;
+  let target = normalizeMediaBaseUrl(rawUrl, '');
   if (isPrivate && target.includes('/uploads/')) {
     target = signUploadUrlPath(target, true, 3600, tokenVersion, mediaId);
   }
-  return target.startsWith('/') ? `${baseUrl}${target}` : target;
+  return target.startsWith('/') && baseUrl ? `${baseUrl}${target}` : target;
 };
 
 const parseFeedMode = (raw?: unknown): FeedMode => {
@@ -516,7 +516,10 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     if (!video) {
       return res.status(404).json({ success: false, error: 'Video not found' });
     }
-    if (video.visibility === 'private' && req.user?.role !== 'admin' && (!req.user || video.userId !== req.user.id)) {
+    if (video.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required: Private video' });
+    }
+    if (video.visibility === 'private' && req.user?.role !== 'admin' && video.userId !== req.user?.id) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
 
@@ -1017,7 +1020,7 @@ router.post('/view', authenticate, (req: AuthenticatedRequest, res: Response) =>
     }
 
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(mediaId, userId, { durationSec: telemetry.durationSec });
+    const result = db.recordMediaView(mediaId, userId, telemetry);
 
     return res.json({
       success: true,
@@ -1047,7 +1050,7 @@ router.post('/social/videos/:videoId/view', authenticate, (req: AuthenticatedReq
       ? (req.body?.viewerId || req.body?.userId || req.headers['x-user-id'] || req.user?.id)
       : req.user!.id;
     const telemetry = extractWatchTelemetry(req.body);
-    const result = db.recordMediaView(videoId, viewerId, { durationSec: telemetry.durationSec });
+    const result = db.recordMediaView(videoId, viewerId, telemetry);
     return res.json({
       success: true,
       viewsCount: result.viewsCount,
@@ -1076,6 +1079,9 @@ router.post('/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) =
     if (!video) {
       return res.status(404).json({ success: false, error: 'Video not found' });
     }
+    if (video.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required: Private video' });
+    }
     if (!canAccessMedia(video, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
@@ -1103,6 +1109,9 @@ router.post('/social/videos/:videoId/watch', optionalAuth, (req: AuthenticatedRe
     const video = db.getMediaById(videoId);
     if (!video) {
       return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (video.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required: Private video' });
     }
     if (!canAccessMedia(video, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
@@ -1440,6 +1449,9 @@ router.delete('/social/search/history', authenticate, (req: AuthenticatedRequest
 router.get('/social/live/:videoId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const video = db.getMediaById(req.params.videoId);
+    if (video && video.visibility === 'private' && !req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required: Private video' });
+    }
     if (video && !canAccessMedia(video, req.user)) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
@@ -1601,12 +1613,15 @@ router.post('/social/monetization/earn', authenticate, requireAdmin, (req: Authe
     if (!targetIdentifier) {
       return res.status(400).json({ success: false, error: 'A target creator is required.' });
     }
+    if (db.isSelfTarget(req.user, targetIdentifier) || db.isSelfTarget(req.user, req.body)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
+    }
     const targetUser = db.findUserByIdentifier(targetIdentifier);
     if (!targetUser) {
       return res.status(404).json({ success: false, error: 'Target creator not found.' });
     }
-    if (targetUser.id === req.user!.id) {
-      return res.status(403).json({ success: false, error: 'Administrators cannot credit their own earnings.' });
+    if (db.isSelfTarget(req.user, targetUser)) {
+      return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
     const amount = Number(req.body?.amount ?? req.body?.earnedAmount ?? req.body?.earnings ?? req.body?.adRevenue ?? 0);
     if (!Number.isFinite(amount) || amount <= 0) {
@@ -1617,6 +1632,7 @@ router.post('/social/monetization/earn', authenticate, requireAdmin, (req: Authe
       userName: req.body?.userName || targetUser.name,
       email: targetUser.email,
       firebaseUid: (targetUser as any).firebaseUid,
+      actingAdmin: req.user,
     });
     return res.json({
       success: true,
@@ -1627,7 +1643,7 @@ router.post('/social/monetization/earn', authenticate, requireAdmin, (req: Authe
       data: result.monetization,
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err.message });
   }
 });
 

@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { Router, Response } from '../shims/express';
-import { db } from '../db';
+import { db, SELF_TARGET_ADMIN_ERROR } from '../db';
 import {
   authenticate,
   requireAdmin,
@@ -53,7 +53,7 @@ router.post('/', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Re
       challenge,
     });
   } catch (err: any) {
-    return res.status(400).json({
+    return res.status(Number(err?.statusCode) || 400).json({
       success: false,
       error: err.message || 'Failed to create creator challenge'
     });
@@ -107,7 +107,7 @@ router.put('/:id', authenticate, requireAdmin, (req: AuthenticatedRequest, res: 
       challenge: updated,
     });
   } catch (err: any) {
-    const status = String(err.message || '').toLowerCase().includes('nahi mila') ? 404 : 400;
+    const status = Number(err?.statusCode) || (String(err.message || '').toLowerCase().includes('nahi mila') ? 404 : 400);
     return res.status(status).json({
       success: false,
       error: err.message || 'Failed to update challenge'
@@ -125,7 +125,7 @@ router.patch('/:id', authenticate, requireAdmin, (req: AuthenticatedRequest, res
       challenge: updated,
     });
   } catch (err: any) {
-    const status = String(err.message || '').toLowerCase().includes('nahi mila') ? 404 : 400;
+    const status = Number(err?.statusCode) || (String(err.message || '').toLowerCase().includes('nahi mila') ? 404 : 400);
     return res.status(status).json({
       success: false,
       error: err.message || 'Failed to update challenge'
@@ -152,7 +152,7 @@ router.patch('/:id/status', authenticate, requireAdmin, (req: AuthenticatedReque
       challenge: updated,
     });
   } catch (err: any) {
-    return res.status(400).json({
+    return res.status(Number(err?.statusCode) || 400).json({
       success: false,
       error: err.message || 'Failed to update challenge status'
     });
@@ -177,7 +177,7 @@ router.post('/:id/status', authenticate, requireAdmin, (req: AuthenticatedReques
       challenge: updated,
     });
   } catch (err: any) {
-    return res.status(400).json({
+    return res.status(Number(err?.statusCode) || 400).json({
       success: false,
       error: err.message || 'Failed to update challenge status'
     });
@@ -189,7 +189,7 @@ router.post('/:id/pause', authenticate, requireAdmin, (req: AuthenticatedRequest
     const updated = db.updateChallengeStatus(req.params.id, 'paused', req.user!.id);
     return res.json({ success: true, message: 'Challenge paused.', data: updated, challenge: updated });
   } catch (err: any) {
-    return res.status(400).json({ success: false, error: err.message || 'Failed to pause challenge' });
+    return res.status(Number(err?.statusCode) || 400).json({ success: false, error: err.message || 'Failed to pause challenge' });
   }
 });
 
@@ -198,7 +198,7 @@ router.post('/:id/resume', authenticate, requireAdmin, (req: AuthenticatedReques
     const updated = db.updateChallengeStatus(req.params.id, 'active', req.user!.id);
     return res.json({ success: true, message: 'Challenge resumed (Active).', data: updated, challenge: updated });
   } catch (err: any) {
-    return res.status(400).json({ success: false, error: err.message || 'Failed to resume challenge' });
+    return res.status(Number(err?.statusCode) || 400).json({ success: false, error: err.message || 'Failed to resume challenge' });
   }
 });
 
@@ -207,7 +207,7 @@ router.post('/:id/cancel', authenticate, requireAdmin, (req: AuthenticatedReques
     const updated = db.updateChallengeStatus(req.params.id, 'cancelled', req.user!.id);
     return res.json({ success: true, message: 'Challenge cancelled.', data: updated, challenge: updated });
   } catch (err: any) {
-    return res.status(400).json({ success: false, error: err.message || 'Failed to cancel challenge' });
+    return res.status(Number(err?.statusCode) || 400).json({ success: false, error: err.message || 'Failed to cancel challenge' });
   }
 });
 
@@ -315,6 +315,12 @@ router.post('/:id/verify', authenticate, (req: AuthenticatedRequest, res: Respon
         error: 'Access denied: You can only verify your own challenge progress.'
       });
     }
+    if (req.user?.role === 'admin' && (db.isSelfTarget(req.user, targetId) || db.isSelfTarget(req.user, String(requestedIdentifier)))) {
+      return res.status(403).json({
+        success: false,
+        error: SELF_TARGET_ADMIN_ERROR
+      });
+    }
 
     const result = db.evaluateChallengeForUser(req.params.id, targetId);
     const monetization = db.getMonetizationData(targetId);
@@ -333,7 +339,7 @@ router.post('/:id/verify', authenticate, (req: AuthenticatedRequest, res: Respon
       transaction: result.transaction,
     });
   } catch (err: any) {
-    const status = String(err.message || '').toLowerCase().includes('not found') ? 404 : 400;
+    const status = Number(err?.statusCode) || (String(err.message || '').toLowerCase().includes('not found') ? 404 : 400);
     return res.status(status).json({
       success: false,
       error: err.message || 'Failed to verify challenge eligibility'

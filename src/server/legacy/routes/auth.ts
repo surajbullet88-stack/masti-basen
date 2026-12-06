@@ -72,8 +72,10 @@ router.post('/register', (req, res) => {
       }
     });
   } catch (err: any) {
-    console.error('Registration error:', err);
     const status = Number(err?.statusCode) || 500;
+    if (status >= 500) {
+      console.error('Registration error:', err);
+    }
     return res.status(status).json({
       success: false,
       error: err.message || 'Server error during registration'
@@ -375,8 +377,10 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       }
     });
   } catch (err: any) {
-    console.error('Email sync auth error:', err);
     const status = Number(err?.statusCode) || 500;
+    if (status >= 500) {
+      console.error('Email sync auth error:', err);
+    }
     return res.status(status).json({
       success: false,
       error: err.message || 'Server error during email authentication'
@@ -579,8 +583,10 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
       }
     });
   } catch (err: any) {
-    console.error('Firebase login error:', err);
     const status = Number(err?.statusCode) || 500;
+    if (status >= 500) {
+      console.error('Firebase login error:', err);
+    }
     return res.status(status).json({ success: false, error: err.message || 'Failed to authenticate Firebase user' });
   }
 });
@@ -596,7 +602,7 @@ router.get('/quick-key', authenticate, (req: AuthenticatedRequest, res: Response
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
   const apiKey = req.user.apiKey || '';
-  const baseUrl = getTrustedBaseUrl(req);
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
 
   return res.json({
     success: true,

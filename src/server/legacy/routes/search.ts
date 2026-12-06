@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
 import { db } from '../db';
-import { optionalAuth, AuthenticatedRequest, getTrustedBaseUrl } from '../middleware/auth';
+import { optionalAuth, AuthenticatedRequest, getTrustedBaseUrl, normalizeMediaBaseUrl } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
 
 const router = Router();
@@ -63,8 +63,8 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       const { userEmail: _ue, ...safeItem } = item as any;
       return {
         ...(isAdmin || (req.user && item.userId === req.user.id) ? item : safeItem),
-        videoUrl: item.fileUrl.startsWith('/') ? `${baseUrl}${item.fileUrl}` : item.fileUrl,
-        thumbnailUrl: item.posterUrl ? (item.posterUrl.startsWith('/') ? `${baseUrl}${item.posterUrl}` : item.posterUrl) : item.fileUrl,
+        videoUrl: normalizeMediaBaseUrl(item.fileUrl, baseUrl),
+        thumbnailUrl: normalizeMediaBaseUrl(item.posterUrl || item.fileUrl, baseUrl),
         qualities,
         qualityUrls,
         profile: {
