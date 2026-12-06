@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin } from '../middleware/auth';
+import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
 
 const router = Router();
@@ -14,6 +14,21 @@ const getBaseUrl = (req: any) => {
 
 const canAdminDelegate = (req: AuthenticatedRequest) =>
   req.user?.role === 'admin' && req.authMethod === 'apiKey';
+
+const canAccessMedia = (media: any, user?: any): boolean => {
+  if (!media) return false;
+  if (media.visibility !== 'private') return true;
+  return Boolean(user && (user.role === 'admin' || media.userId === user.id));
+};
+
+const signSocialMediaUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string): string => {
+  if (!rawUrl) return '';
+  let target = rawUrl;
+  if (isPrivate && target.includes('/uploads/')) {
+    target = signUploadUrlPath(target, true);
+  }
+  return target.startsWith('/') ? `${baseUrl}${target}` : target;
+};
 
 const extractWatchTelemetry = (body: any) => {
   if (!body || typeof body !== 'object') return {};
@@ -214,13 +229,17 @@ router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifie
 
     if (!isPrivileged) {
       const { apiKey: _ak, email: _em, ...safeUser } = (profile.user || {}) as any;
+      const safeLikedIds = (profile.likedMediaIds || []).filter((id: string) => {
+        const m = db.getMediaById(id);
+        return !m || canAccessMedia(m, req.user);
+      });
       return res.json({
         success: true,
         data: {
           syncedAt: profile.syncedAt,
           user: safeUser,
           uploadedMedia: (profile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-          likedMediaIds: profile.likedMediaIds,
+          likedMediaIds: safeLikedIds,
           followers: profile.followers,
           following: profile.following,
           recentChatsCount: 0
@@ -256,12 +275,16 @@ router.get(['/user/:identifier/synced-profile', '/users/:identifier/synced-profi
     let profile: any = rawProfile;
     if (!isPrivileged) {
       const { apiKey: _ak, email: _em, ...safeUser } = (rawProfile.user || {}) as any;
+      const safeLikedIds = (rawProfile.likedMediaIds || []).filter((id: string) => {
+        const m = db.getMediaById(id);
+        return !m || canAccessMedia(m, req.user);
+      });
       user = safeUser;
       profile = {
         syncedAt: rawProfile.syncedAt,
         user: safeUser,
         uploadedMedia: (rawProfile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-        likedMediaIds: rawProfile.likedMediaIds,
+        likedMediaIds: safeLikedIds,
         followers: rawProfile.followers,
         following: rawProfile.following,
         unreadNotificationsCount: 0,
@@ -426,6 +449,14 @@ router.post(['/like', '/likes'], authenticate, (req: AuthenticatedRequest, res: 
       return res.status(400).json({ success: false, error: 'mediaId is required' });
     }
 
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Media item not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
+
     const result = db.toggleLike(mediaId, userId, userName);
     return res.json({
       success: true,
@@ -440,9 +471,13 @@ router.post(['/like', '/likes'], authenticate, (req: AuthenticatedRequest, res: 
 });
 
 // Get Likes for a specific media item
-router.get(['/like/:mediaId', '/likes/:mediaId'], (req: Request, res: Response) => {
+router.get(['/like/:mediaId', '/likes/:mediaId'], optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { mediaId } = req.params;
+    const media = db.getMediaById(mediaId);
+    if (media && !canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
     const likes = db.getMediaLikes(mediaId);
     return res.json({
       success: true,
@@ -457,10 +492,16 @@ router.get(['/like/:mediaId', '/likes/:mediaId'], (req: Request, res: Response) 
 });
 
 // Get Media IDs liked by a user
-router.get('/likes/user/:userId', (req: Request, res: Response) => {
+router.get('/likes/user/:userId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { userId } = req.params;
-    const likedMediaIds = db.getUserLikedMediaIds(userId);
+    const resolvedId = resolveCanonicalUserId(userId);
+    const isSelfOrAdmin = Boolean(req.user && (req.user.role === 'admin' || req.user.id === resolvedId));
+    const likedMediaIds = db.getUserLikedMediaIds(resolvedId).filter((id: string) => {
+      if (isSelfOrAdmin) return true;
+      const m = db.getMediaById(id);
+      return !m || canAccessMedia(m, req.user);
+    });
     return res.json({
       success: true,
       userId,
@@ -485,6 +526,14 @@ router.post(['/comment', '/comments'], authenticate, (req: AuthenticatedRequest,
       return res.status(400).json({ success: false, error: 'mediaId and comment text are required' });
     }
 
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Media item not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
+
     const comment = db.addComment(mediaId, userId, userName, commentText, userAvatar);
     const allComments = db.getComments(mediaId);
 
@@ -501,9 +550,13 @@ router.post(['/comment', '/comments'], authenticate, (req: AuthenticatedRequest,
 });
 
 // Get all comments for a media item
-router.get(['/comment/:mediaId', '/comments/:mediaId'], (req: Request, res: Response) => {
+router.get(['/comment/:mediaId', '/comments/:mediaId'], optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { mediaId } = req.params;
+    const media = db.getMediaById(mediaId);
+    if (media && !canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
     const comments = db.getComments(mediaId);
     return res.json({
       success: true,
@@ -553,6 +606,14 @@ router.post(['/bookmark', '/bookmarks', '/save', '/saves'], authenticate, (req: 
       return res.status(400).json({ success: false, error: 'userId is required to bookmark media' });
     }
 
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Media item not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
+
     const result = db.toggleSave(mediaId, userId);
     return res.json({
       success: true,
@@ -578,17 +639,18 @@ router.get(['/bookmarks/:email', '/saves/:email'], authenticate, (req: Authentic
       return res.status(403).json({ success: false, error: 'Access denied' });
     }
 
-    const rawSaves = db.getUserSaves(targetUserId);
+    const rawSaves = db.getUserSaves(targetUserId).filter(item => canAccessMedia(item, req.user));
     const enrichedBookmarks = rawSaves.map(item => {
       const { qualities, qualityUrls } = buildQualityOptions(item.id, baseUrl, item.width, item.height, item.qualityFiles);
       const creator = db.findUserByIdentifier(item.userId) || db.findUserByEmail(item.userEmail || '');
       const creatorName = creator?.name || item.userName || 'Masti Creator';
       const creatorAvatar = (creator as any)?.avatarUrl || item.userAvatar || '';
+      const isPrivate = item.visibility === 'private';
 
       return {
         ...item,
-        videoUrl: item.fileUrl.startsWith('/') ? `${baseUrl}${item.fileUrl}` : item.fileUrl,
-        thumbnailUrl: item.posterUrl ? (item.posterUrl.startsWith('/') ? `${baseUrl}${item.posterUrl}` : item.posterUrl) : item.fileUrl,
+        videoUrl: signSocialMediaUrl(item.fileUrl, isPrivate, baseUrl),
+        thumbnailUrl: signSocialMediaUrl(item.posterUrl || item.fileUrl, isPrivate, baseUrl),
         qualities,
         qualityUrls,
         profile: {
@@ -626,6 +688,14 @@ router.post(['/share', '/shares'], optionalAuth, (req: AuthenticatedRequest, res
       return res.status(400).json({ success: false, error: 'mediaId is required' });
     }
 
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Media item not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
+
     const result = db.recordShare(mediaId, userId, platform || 'direct', shareUrl);
     return res.json({
       success: true,
@@ -635,14 +705,19 @@ router.post(['/share', '/shares'], optionalAuth, (req: AuthenticatedRequest, res
       message: 'Share recorded successfully'
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to record share' });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message || 'Failed to record share' });
   }
 });
 
 // Get shares for media
-router.get('/share/:mediaId', (req: Request, res: Response) => {
+router.get('/share/:mediaId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { mediaId } = req.params;
+    const media = db.getMediaById(mediaId);
+    if (media && !canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
     const shares = db.getShares(mediaId);
     return res.json({
       success: true,
@@ -1094,8 +1169,8 @@ router.post([
   }
 });
 
-// Add / sync Masti Video App earnings directly into a specific creator's Total Earnings by User ID
-router.post(['/monetization/earn', '/monetization/:identifier/earn'], authenticate, (req: AuthenticatedRequest, res: Response) => {
+// Add / sync Masti Video App earnings directly into a specific creator's Total Earnings by User ID (Admin Only)
+router.post(['/monetization/earn', '/monetization/:identifier/earn'], authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const canDelegate = canAdminDelegate(req);
     const rawIdentifier = req.params.identifier;
@@ -1261,6 +1336,13 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
     if (!mediaId) {
       return res.status(400).json({ success: false, error: 'mediaId is required' });
     }
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Media item not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+    }
 
     const telemetry = extractWatchTelemetry(req.body);
     const result = db.recordMediaView(mediaId, viewerId, telemetry);
@@ -1286,6 +1368,13 @@ router.post('/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) =
       : req.user?.id;
     if (!mediaId) {
       return res.status(400).json({ success: false, error: 'mediaId is required' });
+    }
+    const media = db.getMediaById(mediaId);
+    if (!media) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(media, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
     const telemetry = extractWatchTelemetry(req.body);
     const result = db.recordWatchTelemetry(mediaId, viewerId, telemetry);
@@ -1378,21 +1467,36 @@ router.get(['/call/signals/:receiverId', '/call/signals', '/calls/signals/:recei
   }
 });
 
-// Update Call status (e.g. connected, ended)
+// Update Call status (e.g. connected, ended) — strictly restricted to call participants or Admin
 router.post(['/call/status', '/calls/status'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { callId, status } = req.body;
     if (!callId || !status) {
       return res.status(400).json({ success: false, error: 'callId and status are required' });
     }
-    const updated = db.updateCallStatus(callId, status);
+    if (status !== 'connected' && status !== 'ended') {
+      return res.status(400).json({ success: false, error: 'Status must be connected or ended' });
+    }
+    const call = db.getCallById(String(callId));
+    if (!call) {
+      return res.status(404).json({ success: false, error: 'Call record not found' });
+    }
+    const requesterId = resolveCanonicalUserId(req.user!.id);
+    const isParticipant =
+      resolveCanonicalUserId(call.callerId) === requesterId ||
+      resolveCanonicalUserId(call.receiverId) === requesterId;
+    if (req.user!.role !== 'admin' && !isParticipant) {
+      return res.status(403).json({ success: false, error: 'Access denied: Only call participants or admin can update call status' });
+    }
+    const updated = db.updateCallStatus(String(callId), status);
     return res.json({
       success: true,
       message: `Call status updated to ${status}`,
       data: updated
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message });
   }
 });
 

@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { Router, Response } from '../shims/express';
 import { db } from '../db';
-import { AuthenticatedRequest, optionalAuth } from '../middleware/auth';
+import { AuthenticatedRequest, optionalAuth, signUploadUrlPath } from '../middleware/auth';
 import {
   buildMasterM3u8,
   isSafeHlsSegmentFilename,
@@ -111,9 +111,10 @@ router.get('/:id/:quality/segment/:filename', optionalAuth, (req: AuthenticatedR
   }
 
   const encodedKey = storedKey.split('/').map(encodeURIComponent).join('/');
+  const redirectTarget = signUploadUrlPath(`/uploads/${encodedKey}`, item.visibility === 'private');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', item.visibility === 'private' ? 'private, no-store' : 'public, max-age=3600');
-  return res.redirect(`/uploads/${encodedKey}`);
+  return res.redirect(redirectTarget);
 });
 
 export default router;

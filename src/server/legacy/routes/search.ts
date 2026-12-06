@@ -47,8 +47,11 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
 
     const cleanTagQuery = query.replace(/^#/, '');
 
-    // 1. Search Videos (titles, descriptions/captions, hashtags, creator name)
-    const allVideos = db.getAllMedia({ mediaType: 'video' });
+    // 1. Search Videos (titles, descriptions/captions, hashtags, creator name) — exclude private videos unless owner or admin
+    const isAdmin = req.user?.role === 'admin';
+    const allVideos = db.getAllMedia({ mediaType: 'video' }).filter(v =>
+      v.visibility !== 'private' || isAdmin || (req.user && v.userId === req.user.id)
+    );
     const matchedVideos = allVideos.filter(v => {
       const matchTitle = (v.title || '').toLowerCase().includes(query);
       const matchCaption = (v.caption || '').toLowerCase().includes(query);
@@ -61,8 +64,9 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     }).slice(0, limit).map(item => {
       const { qualities, qualityUrls } = buildQualityOptions(item.id, baseUrl, item.width, item.height, item.qualityFiles);
       const creator = db.findUserByIdentifier(item.userId) || db.findUserByEmail(item.userEmail || '');
+      const { userEmail: _ue, ...safeItem } = item as any;
       return {
-        ...item,
+        ...(isAdmin || (req.user && item.userId === req.user.id) ? item : safeItem),
         videoUrl: item.fileUrl.startsWith('/') ? `${baseUrl}${item.fileUrl}` : item.fileUrl,
         thumbnailUrl: item.posterUrl ? (item.posterUrl.startsWith('/') ? `${baseUrl}${item.posterUrl}` : item.posterUrl) : item.fileUrl,
         qualities,
@@ -77,19 +81,19 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       };
     });
 
-    // 2. Search Users / Creators (names, usernames, bio, email)
+    // 2. Search Users / Creators (only admins match/receive user emails)
     const allUsers = db.getUsers();
     const matchedUsers = allUsers.filter(u => {
       const matchName = (u.name || '').toLowerCase().includes(query);
       const matchUsername = (u.username || '').toLowerCase().includes(query);
       const matchBio = ((u as any).bio || '').toLowerCase().includes(query);
-      const matchEmail = (u.email || '').toLowerCase().includes(query);
+      const matchEmail = isAdmin && (u.email || '').toLowerCase().includes(query);
       return matchName || matchUsername || matchBio || matchEmail;
     }).slice(0, limit).map(u => ({
       id: u.id,
       name: u.name,
       username: u.username || (u.email ? u.email.split('@')[0] : `user_${u.id.slice(0, 6)}`),
-      email: u.email,
+      ...(isAdmin || req.user?.id === u.id ? { email: u.email } : {}),
       avatarUrl: (u as any).avatarUrl || '',
       bio: (u as any).bio || '',
       socialLinks: (u as any).socialLinks || {},
@@ -98,7 +102,7 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       followingCount: u.followingCount || 0
     }));
 
-    // 3. Search Hashtags (aggregated tags and hashtags)
+    // 3. Search Hashtags (aggregated tags and hashtags from visible videos only)
     const hashtagMap = new Map<string, number>();
     for (const v of allVideos) {
       if (Array.isArray(v.tags)) {

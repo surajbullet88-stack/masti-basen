@@ -5,11 +5,40 @@ import path from 'pathe';
 import fs from '../shims/fs';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin } from '../middleware/auth';
-import { buildQualityOptions, buildAdaptiveStreamMeta, extractVideoMetadata, verifyAndSaveQualityMp4, saveHlsVariantAssets } from '../services/videoQuality';
-import { validateRemoteMediaUrl } from '../services/urlSafety';
+import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
+import {
+  buildQualityOptions,
+  buildAdaptiveStreamMeta,
+  extractVideoMetadata,
+  REAL_QUALITY_LEVELS,
+  verifyAndSaveQualityMp4,
+  saveHlsVariantAssets
+} from '../services/videoQuality';
+import { validateRemoteMediaUrl, validateSafeAssetUrl } from '../services/urlSafety';
+import {
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  sanitizeFolderName,
+  sanitizeUploadFilename,
+  validateUploadFile
+} from '../services/uploadSafety';
 import { updateOwnProfile } from '../services/profileSync';
 import type { FeedMode, WatchTelemetryInput } from '../services/recommendation';
+
+const canAccessMedia = (media: any, user?: any): boolean => {
+  if (!media) return false;
+  if (media.visibility !== 'private') return true;
+  return Boolean(user && (user.role === 'admin' || media.userId === user.id));
+};
+
+const signItemUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string): string => {
+  if (!rawUrl) return '';
+  let target = rawUrl;
+  if (isPrivate && target.includes('/uploads/')) {
+    target = signUploadUrlPath(target, true);
+  }
+  return target.startsWith('/') ? `${baseUrl}${target}` : target;
+};
 
 const parseFeedMode = (raw?: unknown): FeedMode => {
   const val = String(raw || '').trim().toLowerCase();
@@ -48,16 +77,28 @@ const storage = multer.diskStorage({
   },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase() || '.mp4';
-    const cleanBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30);
-    const uniqueSuffix = `${Date.now()}_${uuidv4().slice(0, 8)}`;
-    const storedName = `mv_${cleanBase}_${uniqueSuffix}${ext}`;
-    cb(null, storedName);
+    cb(null, sanitizeUploadFilename(file.originalname, 'mv', ext));
   }
 });
 
+const fileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+  const checked = validateUploadFile(file, 'media');
+  if (checked.ok) {
+    cb(null, true);
+  } else {
+    const err: any = new Error(checked.error);
+    err.statusCode = 400;
+    cb(err);
+  }
+};
+
 const upload = multer({
-  storage
-  // Unlimited file size and batch uploads
+  storage,
+  fileFilter,
+  limits: {
+    fileSize: MAX_UPLOAD_FILE_BYTES,
+    files: MAX_UPLOAD_FILES
+  }
 });
 
 const getBaseUrl = (req: any) => {
@@ -178,7 +219,8 @@ router.post('/admob', authenticate, requireAdmin, (req: AuthenticatedRequest, re
       reelsAdFrequency: updated.adFrequency || 4
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to update AdMob config' });
+    const status = Number(err?.statusCode) || 400;
+    return res.status(status).json({ success: false, error: err.message || 'Failed to update AdMob config' });
   }
 });
 
@@ -197,8 +239,15 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       });
     }
 
+    if (req.body.visibility !== undefined && !['public', 'private', 'unlisted'].includes(String(req.body.visibility))) {
+      return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
+    }
+    const visibility = (req.body.visibility as 'public' | 'private' | 'unlisted') || 'public';
+
     const user = getActingUser(req);
     const baseUrl = getBaseUrl(req);
+    const defaultFolder = sanitizeFolderName(user.name, 'Videos');
+    const targetFolder = sanitizeFolderName(req.body.folder, defaultFolder);
 
     if (allFiles.length === 0 && rawVideoUrlLink) {
       const checked = validateRemoteMediaUrl(rawVideoUrlLink);
@@ -207,9 +256,17 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       }
       const title = (typeof req.body.title === 'string' && req.body.title.trim()) || checked.filename.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ') || 'Imported Video';
       const caption = (typeof req.body.caption === 'string' && req.body.caption.trim()) || (typeof req.body.description === 'string' ? req.body.description.trim() : '');
-      const posterUrl = typeof req.body.posterUrl === 'string' && /^https?:\/\//i.test(req.body.posterUrl.trim())
+      const rawPosterInput = typeof req.body.posterUrl === 'string' && req.body.posterUrl.trim()
         ? req.body.posterUrl.trim()
-        : (typeof req.body.thumbnailUrl === 'string' && /^https?:\/\//i.test(req.body.thumbnailUrl.trim()) ? req.body.thumbnailUrl.trim() : undefined);
+        : (typeof req.body.thumbnailUrl === 'string' && req.body.thumbnailUrl.trim() ? req.body.thumbnailUrl.trim() : '');
+      let posterUrl: string | undefined;
+      if (rawPosterInput) {
+        const checkedPoster = validateSafeAssetUrl(rawPosterInput);
+        if (!checkedPoster.ok) {
+          return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+        }
+        posterUrl = checkedPoster.url;
+      }
 
       const createdMedia = db.addMediaFile({
         userId: user.id,
@@ -227,8 +284,9 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         thumbnailUrl: posterUrl || checked.url,
         title,
         caption,
+        visibility,
         tags: ['mastivideo', 'short', 'url_import'],
-        folder: (req.body.folder as string) || (user.name ? user.name.trim().replace(/[/\\:*?"<>|]/g, '_') : 'Videos'),
+        folder: targetFolder,
         isOriginal: false,
         viewsCount: 0,
         likesCount: 0,
@@ -244,8 +302,11 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         fileUrl: checked.url
       });
     }
-    const videoFile = allFiles.find(f => f.mimetype.startsWith('video/') || f.originalname.match(/\.(mp4|webm|mov|mkv|avi|ogv)$/i)) || allFiles[0];
-    const thumbFile = allFiles.find(f => f !== videoFile && f.mimetype.startsWith('image/'));
+    const videoFile = allFiles.find(f => validateUploadFile(f, 'video').ok);
+    if (!videoFile) {
+      return res.status(400).json({ success: false, error: 'A valid video file is required.' });
+    }
+    const thumbFile = allFiles.find(f => f !== videoFile && validateUploadFile(f, 'image').ok);
 
     const title = req.body.title || req.body.name || path.basename(videoFile.originalname, path.extname(videoFile.originalname));
     const caption = req.body.caption || req.body.description || '';
@@ -260,7 +321,6 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       duration = duration || probed.duration;
       sourceShortSide = sourceShortSide || probed.sourceShortSide;
     }
-    const visibility = (req.body.visibility as 'public' | 'private' | 'unlisted') || 'public';
     const commentsEnabled = req.body.commentsEnabled !== 'false' && req.body.commentsEnabled !== false;
     const duetEnabled = req.body.duetEnabled !== 'false' && req.body.duetEnabled !== false;
 
@@ -292,9 +352,28 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         musicObj = { title: req.body.music, artist: user.name };
       }
     }
+    if (musicObj?.url) {
+      const checkedMusicUrl = validateSafeAssetUrl(String(musicObj.url));
+      if (!checkedMusicUrl.ok) {
+        return res.status(400).json({ success: false, error: `Invalid music URL: ${checkedMusicUrl.error}` });
+      }
+      musicObj = { ...musicObj, url: checkedMusicUrl.url };
+    }
 
     const fileUrl = `${baseUrl}/uploads/${videoFile.filename}`;
-    const posterUrl = thumbFile ? `${baseUrl}/uploads/${thumbFile.filename}` : (req.body.posterUrl || req.body.thumbnailUrl || undefined);
+    let posterUrl: string | undefined;
+    if (thumbFile) {
+      posterUrl = `${baseUrl}/uploads/${thumbFile.filename}`;
+    } else if (req.body.posterUrl || req.body.thumbnailUrl) {
+      const rawPoster = String(req.body.posterUrl || req.body.thumbnailUrl).trim();
+      if (rawPoster) {
+        const checkedPoster = validateSafeAssetUrl(rawPoster);
+        if (!checkedPoster.ok) {
+          return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+        }
+        posterUrl = checkedPoster.url;
+      }
+    }
 
     const createdMedia = db.addMediaFile({
       userId: user.id,
@@ -323,7 +402,7 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       duetEnabled,
       music: musicObj,
       tags: parsedTags,
-      folder: (req.body.folder as string) || (user.name ? user.name.trim().replace(/[/\\:*?"<>|]/g, '_') : 'Videos'),
+      folder: targetFolder,
       isOriginal:
         req.body.isOriginal !== 'false' &&
         req.body.isOriginal !== false &&
@@ -404,12 +483,17 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       const { qualities, qualityUrls } = buildQualityOptions(item.id, baseUrl, item.width, item.height, item.qualityFiles, item.hlsFiles);
       const adaptiveMeta = buildAdaptiveStreamMeta(item, baseUrl);
       const counts = db.getMediaEngagementCounts(item.id);
+      const isPrivate = item.visibility === 'private';
+      const signedFileUrl = signItemUrl(item.fileUrl, isPrivate, baseUrl);
+      const signedPosterUrl = item.posterUrl ? signItemUrl(item.posterUrl, isPrivate, baseUrl) : undefined;
       return {
         ...item,
         ...counts,
-        url: item.fileUrl.startsWith('/') ? `${baseUrl}${item.fileUrl}` : item.fileUrl,
-        videoUrl: item.fileUrl.startsWith('/') ? `${baseUrl}${item.fileUrl}` : item.fileUrl,
-        thumbnailUrl: item.posterUrl ? (item.posterUrl.startsWith('/') ? `${baseUrl}${item.posterUrl}` : item.posterUrl) : item.fileUrl,
+        url: signedFileUrl,
+        fileUrl: signedFileUrl,
+        videoUrl: signedFileUrl,
+        posterUrl: signedPosterUrl,
+        thumbnailUrl: signedPosterUrl || signedFileUrl,
         qualities,
         qualityUrls,
         ...adaptiveMeta,
@@ -438,14 +522,20 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     const baseUrl = getBaseUrl(req);
     const { qualities, qualityUrls } = buildQualityOptions(video.id, baseUrl, video.width, video.height, video.qualityFiles, video.hlsFiles);
     const adaptiveMeta = buildAdaptiveStreamMeta(video, baseUrl);
+    const isPrivate = video.visibility === 'private';
+    const signedVideoUrl = signItemUrl(video.fileUrl, isPrivate, baseUrl);
+    const signedPosterUrl = video.posterUrl ? signItemUrl(video.posterUrl, isPrivate, baseUrl) : undefined;
 
     return res.json({
       success: true,
       data: {
         ...video,
         ...counts,
-        videoUrl: video.fileUrl.startsWith('/') ? `${baseUrl}${video.fileUrl}` : video.fileUrl,
-        thumbnailUrl: video.posterUrl ? (video.posterUrl.startsWith('/') ? `${baseUrl}${video.posterUrl}` : video.posterUrl) : video.fileUrl,
+        url: signedVideoUrl,
+        fileUrl: signedVideoUrl,
+        videoUrl: signedVideoUrl,
+        posterUrl: signedPosterUrl,
+        thumbnailUrl: signedPosterUrl || signedVideoUrl,
         qualities,
         qualityUrls,
         ...adaptiveMeta,
@@ -480,6 +570,9 @@ router.post('/:id/quality/:quality', authenticate, async (req: AuthenticatedRequ
       return res.status(403).json({ success: false, error: 'Not allowed' });
     }
     const quality = req.params.quality;
+    if (!(REAL_QUALITY_LEVELS as readonly string[]).includes(quality)) {
+      return res.status(400).json({ success: false, error: 'Invalid quality' });
+    }
     const fd: FormData | undefined = (req as any)._formData;
     let file: File | undefined;
     fd?.forEach((v) => { if (!file && typeof v !== 'string') file = v as File; });
@@ -531,6 +624,9 @@ router.post('/:id/hls/:quality', authenticate, async (req: AuthenticatedRequest,
       return res.status(403).json({ success: false, error: 'Not allowed' });
     }
     const quality = req.params.quality;
+    if (quality !== 'original' && !(REAL_QUALITY_LEVELS as readonly string[]).includes(quality)) {
+      return res.status(400).json({ success: false, error: 'Invalid quality' });
+    }
     const fd: FormData | undefined = (req as any)._formData;
     let playlistText = typeof req.body?.playlist === 'string' ? req.body.playlist : '';
     const segmentFiles: Array<{ filename: string; bytes: Uint8Array }> = [];
@@ -592,12 +688,42 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
       return res.status(403).json({ success: false, error: 'Permission denied. Only video owner or admin can edit.' });
     }
 
-    const { title, caption, hashtags, mentions, tags, music, soundtrackTitle, audioUrl, visibility } = req.body;
+    const { title, caption, hashtags, mentions, tags, music, soundtrackTitle, audioUrl, visibility, posterUrl, thumbnailUrl, folder } = req.body;
     const updates: any = {};
 
     if (title !== undefined) updates.title = title;
     if (caption !== undefined) updates.caption = caption;
-    if (visibility !== undefined) updates.visibility = visibility;
+    if (folder !== undefined) updates.folder = sanitizeFolderName(folder, video.folder || 'Videos');
+    if (visibility !== undefined) {
+      if (!['public', 'private', 'unlisted'].includes(String(visibility))) {
+        return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
+      }
+      updates.visibility = visibility;
+    }
+    if (posterUrl !== undefined) {
+      const cleanPoster = posterUrl ? String(posterUrl).trim() : '';
+      if (cleanPoster) {
+        const checkedPoster = validateSafeAssetUrl(cleanPoster);
+        if (!checkedPoster.ok) {
+          return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+        }
+        updates.posterUrl = checkedPoster.url;
+      } else {
+        updates.posterUrl = undefined;
+      }
+    }
+    if (thumbnailUrl !== undefined) {
+      const cleanThumb = thumbnailUrl ? String(thumbnailUrl).trim() : '';
+      if (cleanThumb) {
+        const checkedThumb = validateSafeAssetUrl(cleanThumb);
+        if (!checkedThumb.ok) {
+          return res.status(400).json({ success: false, error: `Invalid thumbnailUrl: ${checkedThumb.error}` });
+        }
+        updates.thumbnailUrl = checkedThumb.url;
+      } else {
+        updates.thumbnailUrl = undefined;
+      }
+    }
 
     const combinedText = `${updates.title || video.title || ''} ${updates.caption || video.caption || ''}`;
     const autoHashtags = (combinedText.match(/#[a-zA-Z0-9_\u0900-\u097F]+/g) || []).map(t => t.replace('#', '').trim());
@@ -616,12 +742,33 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
     }
 
     if (music !== undefined) {
-      updates.music = typeof music === 'string' ? { title: music, url: audioUrl } : music;
+      const nextMusic = typeof music === 'string' ? { title: music, url: audioUrl } : music;
+      if (nextMusic?.url) {
+        const checkedMusic = validateSafeAssetUrl(String(nextMusic.url));
+        if (!checkedMusic.ok) {
+          return res.status(400).json({ success: false, error: `Invalid music URL: ${checkedMusic.error}` });
+        }
+        nextMusic.url = checkedMusic.url;
+      }
+      updates.music = nextMusic;
     } else if (soundtrackTitle !== undefined || audioUrl !== undefined) {
+      let safeAudioUrl = video.music?.url || undefined;
+      if (audioUrl !== undefined) {
+        const cleanAudio = audioUrl ? String(audioUrl).trim() : '';
+        if (cleanAudio) {
+          const checkedAudio = validateSafeAssetUrl(cleanAudio);
+          if (!checkedAudio.ok) {
+            return res.status(400).json({ success: false, error: `Invalid audioUrl: ${checkedAudio.error}` });
+          }
+          safeAudioUrl = checkedAudio.url;
+        } else {
+          safeAudioUrl = undefined;
+        }
+      }
       updates.music = {
         title: soundtrackTitle || video.music?.title || 'Original Soundtrack',
         artist: video.userName || 'Creator',
-        url: audioUrl || video.music?.url || undefined
+        url: safeAudioUrl
       };
     }
 
@@ -632,7 +779,8 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
     const updated = db.updateMediaFile(req.params.id, updates);
     return res.json({ success: true, message: 'Video updated successfully', data: updated });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message });
   }
 });
 
@@ -713,13 +861,17 @@ router.get('/social/profile/:userId', optionalAuth, (req: AuthenticatedRequest, 
     const isPrivileged = Boolean(req.user && (req.user.role === 'admin' || req.user.id === resolvedId));
     if (!isPrivileged) {
       const { apiKey: _ak, email: _em, ...safeUser } = (profile.user || {}) as any;
+      const safeLikedIds = (profile.likedMediaIds || []).filter((id: string) => {
+        const m = db.getMediaById(id);
+        return !m || canAccessMedia(m, req.user);
+      });
       return res.json({
         success: true,
         data: {
           syncedAt: profile.syncedAt,
           user: safeUser,
           uploadedMedia: (profile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-          likedMediaIds: profile.likedMediaIds,
+          likedMediaIds: safeLikedIds,
           followers: profile.followers,
           following: profile.following,
           recentChatsCount: 0
@@ -743,6 +895,13 @@ router.get('/social/profile/:userId', optionalAuth, (req: AuthenticatedRequest, 
 router.post('/social/videos/:videoId/like', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const actor = getActingUser(req);
     const result = db.toggleLike(videoId, actor.id, actor.name);
     return res.json({
@@ -759,6 +918,13 @@ router.post('/social/videos/:videoId/like', authenticate, (req: AuthenticatedReq
 router.post('/social/videos/:videoId/save', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const actor = getActingUser(req);
     const result = db.toggleSave(videoId, actor.id);
     return res.json({
@@ -775,7 +941,7 @@ router.post('/social/videos/:videoId/save', authenticate, (req: AuthenticatedReq
 router.get('/social/saves', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const actor = getActingUser(req);
-    const saves = db.getUserSaves(actor.id);
+    const saves = db.getUserSaves(actor.id).filter(m => canAccessMedia(m, req.user));
     return res.json({
       success: true,
       count: saves.length,
@@ -802,6 +968,9 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
     if (!video) {
       return res.status(404).json({ success: false, error: 'Video not found' });
     }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
 
     const telemetry = extractWatchTelemetry(req.body);
     const result = db.recordMediaView(mediaId, userId, telemetry);
@@ -823,6 +992,13 @@ router.post('/view', optionalAuth, (req: AuthenticatedRequest, res: Response) =>
 router.post('/social/videos/:videoId/view', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const viewerId = canAdminDelegate(req)
       ? (req.body?.viewerId || req.body?.userId || req.headers['x-user-id'] || req.user?.id)
       : req.user?.id;
@@ -852,6 +1028,13 @@ router.post('/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) =
     if (!mediaId) {
       return res.status(400).json({ success: false, error: 'mediaId is required' });
     }
+    const video = db.getMediaById(mediaId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
 
     const telemetry = extractWatchTelemetry(req.body);
     const result = db.recordWatchTelemetry(mediaId, viewerId, telemetry);
@@ -873,6 +1056,13 @@ router.post('/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) =
 router.post('/social/videos/:videoId/watch', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const viewerId = canAdminDelegate(req)
       ? (req.body?.viewerId || req.body?.userId || req.headers['x-user-id'] || req.user?.id)
       : req.user?.id;
@@ -904,6 +1094,13 @@ router.get('/interests', authenticate, (req: AuthenticatedRequest, res: Response
 router.post('/social/videos/:videoId/share', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const { platform, shareUrl } = req.body;
     const actorId = canAdminDelegate(req)
       ? (req.body?.userId || req.headers['x-user-id'] || req.user?.id)
@@ -911,7 +1108,8 @@ router.post('/social/videos/:videoId/share', optionalAuth, (req: AuthenticatedRe
     const result = db.recordShare(videoId, actorId, platform, shareUrl);
     return res.json({ success: true, data: result });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message });
   }
 });
 
@@ -920,8 +1118,12 @@ router.post('/social/videos/:videoId/share', optionalAuth, (req: AuthenticatedRe
 // ==========================================
 
 // GET /api/videos/social/videos/:videoId/comments - Get comments for video
-router.get('/social/videos/:videoId/comments', (req: Request, res: Response) => {
+router.get('/social/videos/:videoId/comments', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
+    const video = db.getMediaById(req.params.videoId);
+    if (video && !canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const comments = db.getComments(req.params.videoId);
     return res.json({ success: true, count: comments.length, data: comments });
   } catch (err: any) {
@@ -933,7 +1135,14 @@ router.get('/social/videos/:videoId/comments', (req: Request, res: Response) => 
 router.post('/social/videos/:videoId/comments', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { videoId } = req.params;
-    const { text, replyToCommentId } = req.body;
+    const video = db.getMediaById(videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
+    const { text } = req.body;
 
     if (!text || !text.trim()) {
       return res.status(400).json({ success: false, error: 'Comment text is required' });
@@ -1156,8 +1365,12 @@ router.delete('/social/search/history', authenticate, (req: AuthenticatedRequest
 // 8. LIVE STREAM COUNT
 // ==========================================
 
-router.get('/social/live/:videoId', (req: Request, res: Response) => {
+router.get('/social/live/:videoId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
+    const video = db.getMediaById(req.params.videoId);
+    if (video && !canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const result = db.getLiveVideoViewerCount(req.params.videoId);
     return res.json({ success: true, data: result });
   } catch (err: any) {
@@ -1243,6 +1456,13 @@ router.post('/social/users/:userId/mute', authenticate, (req: AuthenticatedReque
 
 router.post('/social/videos/:videoId/report', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
+    const video = db.getMediaById(req.params.videoId);
+    if (!video) {
+      return res.status(404).json({ success: false, error: 'Video not found' });
+    }
+    if (!canAccessMedia(video, req.user)) {
+      return res.status(403).json({ success: false, error: 'Access denied: Private video' });
+    }
     const actor = getActingUser(req);
     const { reason } = req.body;
     const report = db.reportContent(actor.id, 'video', req.params.videoId, reason || 'Inappropriate content');
@@ -1295,7 +1515,7 @@ router.get('/social/monetization', authenticate, (req: AuthenticatedRequest, res
   }
 });
 
-router.post('/social/monetization/earn', authenticate, (req: AuthenticatedRequest, res: Response) => {
+router.post('/social/monetization/earn', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const actor = getActingUser(req);
     const amount = Number(req.body?.amount ?? req.body?.earnedAmount ?? req.body?.earnings ?? req.body?.adRevenue ?? 0);

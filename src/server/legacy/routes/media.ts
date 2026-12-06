@@ -5,10 +5,34 @@ import path from 'pathe';
 import fs from '../shims/fs';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth } from '../middleware/auth';
+import {
+  AuthenticatedRequest,
+  authenticate,
+  optionalAuth,
+  signUploadUrlPath
+} from '../middleware/auth';
 import { MediaType } from '@/legacy-app/types';
-import { buildQualityOptions, buildAdaptiveStreamMeta, extractVideoMetadata, normalizeQuality, verifyAndSaveQualityMp4, saveHlsVariantAssets } from '../services/videoQuality';
-import { validateRemoteMediaUrl } from '../services/urlSafety';
+import {
+  buildQualityOptions,
+  buildAdaptiveStreamMeta,
+  extractVideoMetadata,
+  normalizeQuality,
+  REAL_QUALITY_LEVELS,
+  verifyAndSaveQualityMp4,
+  saveHlsVariantAssets
+} from '../services/videoQuality';
+import {
+  resolveAndValidateRemoteUrl,
+  validateRemoteMediaUrl,
+  validateSafeAssetUrl
+} from '../services/urlSafety';
+import {
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  sanitizeFolderName,
+  sanitizeUploadFilename,
+  validateUploadFile
+} from '../services/uploadSafety';
 
 const router = Router();
 const UPLOADS_DIR = path.resolve('/', 'uploads');
@@ -24,43 +48,48 @@ const storage = multer.diskStorage({
   },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase() || '';
-    const cleanBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30);
-    const uniqueSuffix = `${Date.now()}_${uuidv4().slice(0, 8)}`;
-    const storedName = `mb_${cleanBase}_${uniqueSuffix}${ext}`;
-    cb(null, storedName);
+    cb(null, sanitizeUploadFilename(file.originalname, 'mb', ext));
   }
 });
 
-// File filter for images, videos, and audio files
 const fileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
-  const allowedMime = [
-    // Image MIME types
-    'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/svg+xml', 'image/avif',
-    // Video MIME types
-    'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska',
-    // Audio MIME types
-    'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/wave', 'audio/x-wav', 'audio/ogg', 'audio/aac',
-    'audio/m4a', 'audio/x-m4a', 'audio/mp4', 'audio/flac', 'audio/x-flac', 'audio/opus', 'audio/webm',
-    'audio/midi', 'audio/x-midi'
-  ];
-
-  if (
-    file.mimetype.startsWith('image/') ||
-    file.mimetype.startsWith('video/') ||
-    file.mimetype.startsWith('audio/') ||
-    allowedMime.includes(file.mimetype) ||
-    file.originalname.match(/\.(mp3|wav|ogg|oga|opus|m4a|aac|flac|weba|mp4|webm|mov|mkv|avi|jpg|jpeg|png|webp|gif|svg|avif)$/i)
-  ) {
+  const checked = validateUploadFile(file, 'media');
+  if (checked.ok) {
     cb(null, true);
   } else {
-    cb(new Error(`Unsupported file type: ${file.mimetype}. Images, videos, and audio files are supported.`));
+    const err: any = new Error(checked.error);
+    err.statusCode = 400;
+    cb(err);
+  }
+};
+
+const posterFileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+  const checked = validateUploadFile(file, 'image');
+  if (checked.ok) {
+    cb(null, true);
+  } else {
+    const err: any = new Error(checked.error);
+    err.statusCode = 400;
+    cb(err);
   }
 };
 
 const upload = multer({
   storage,
-  fileFilter
-  // Unlimited file size and unlimited files per batch
+  fileFilter,
+  limits: {
+    fileSize: MAX_UPLOAD_FILE_BYTES,
+    files: MAX_UPLOAD_FILES
+  }
+});
+
+const posterUpload = multer({
+  storage,
+  fileFilter: posterFileFilter,
+  limits: {
+    fileSize: 15 * 1024 * 1024,
+    files: 1
+  }
 });
 
 // Helper to construct public URL (both absolute and relative supported)
@@ -77,12 +106,30 @@ const enrichMediaItem = (item: any, req: any) => {
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const baseUrl = host ? `${proto}://${host}` : '';
-  
+  const isPrivate = item.visibility === 'private';
+
   let fullUrl = item.fileUrl || '';
+  if (fullUrl.startsWith('/uploads/')) {
+    fullUrl = signUploadUrlPath(fullUrl, isPrivate);
+  }
   if (fullUrl.startsWith('/')) {
     fullUrl = `${baseUrl}${fullUrl}`;
+  } else if (isPrivate && fullUrl.includes('/uploads/')) {
+    fullUrl = signUploadUrlPath(fullUrl, true);
   }
-  
+
+  let posterFullUrl = item.posterUrl ? String(item.posterUrl) : '';
+  if (posterFullUrl) {
+    if (posterFullUrl.startsWith('/uploads/')) {
+      posterFullUrl = signUploadUrlPath(posterFullUrl, isPrivate);
+    }
+    if (posterFullUrl.startsWith('/')) {
+      posterFullUrl = `${baseUrl}${posterFullUrl}`;
+    } else if (isPrivate && posterFullUrl.includes('/uploads/')) {
+      posterFullUrl = signUploadUrlPath(posterFullUrl, true);
+    }
+  }
+
   const displayTitle = item.title || item.originalName;
 
   const qualityInfo = item.mediaType === 'video'
@@ -108,7 +155,8 @@ const enrichMediaItem = (item: any, req: any) => {
     qualityUrls: qualityInfo.qualityUrls,
     title: displayTitle,
     name: displayTitle,
-    thumbnailUrl: item.posterUrl ? (item.posterUrl.startsWith('/') ? `${baseUrl}${item.posterUrl}` : item.posterUrl) : fullUrl
+    posterUrl: posterFullUrl || undefined,
+    thumbnailUrl: posterFullUrl || fullUrl
   };
 };
 
@@ -158,6 +206,11 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       });
     }
 
+    if (req.body.visibility !== undefined && !['public', 'private', 'unlisted'].includes(String(req.body.visibility))) {
+      return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
+    }
+    const requestedVisibility = (req.body.visibility as 'public' | 'private' | 'unlisted') || 'public';
+
     // If videoUrlLink is provided without file, validate URL (SSRF-safe) and create media record
     if (allFiles.length === 0 && videoUrlLink) {
       const checked = validateRemoteMediaUrl(videoUrlLink);
@@ -173,10 +226,8 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       const title = rawTitle || checked.filename.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ') || 'Imported Video';
       const caption = rawCaption;
 
-      const incomingUserFolder = (userName && userName.trim())
-        ? userName.trim().replace(/[\/\\:*?"<>|]/g, '_')
-        : (userEmail ? userEmail.split('@')[0].replace(/[\/\\:*?"<>|]/g, '_') : 'General');
-      const targetFolder = (typeof req.body.folder === 'string' && req.body.folder.trim()) ? req.body.folder.trim() : incomingUserFolder;
+      const incomingUserFolder = sanitizeFolderName(userName || (userEmail ? userEmail.split('@')[0] : 'General'), 'General');
+      const targetFolder = sanitizeFolderName(req.body.folder, incomingUserFolder);
 
       const combinedText = `${title} ${caption}`;
       const itemHashtags = (combinedText.match(/#[a-zA-Z0-9_\u0900-\u097F]+/g) || []).map(t => t.replace('#', '').trim());
@@ -192,7 +243,14 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
 
       const rawSoundtrackTitle = typeof req.body.soundtrackTitle === 'string' ? req.body.soundtrackTitle.trim() : '';
       const rawAudioUrl = typeof req.body.audioUrl === 'string' ? req.body.audioUrl.trim() : '';
-      const safeAudioUrl = rawAudioUrl && (rawAudioUrl.startsWith('/') || /^https?:\/\//i.test(rawAudioUrl)) ? rawAudioUrl : undefined;
+      let safeAudioUrl: string | undefined;
+      if (rawAudioUrl) {
+        const checkedAudio = validateSafeAssetUrl(rawAudioUrl);
+        if (!checkedAudio.ok) {
+          return res.status(400).json({ success: false, error: `Invalid audioUrl: ${checkedAudio.error}` });
+        }
+        safeAudioUrl = checkedAudio.url;
+      }
       const musicObj = (rawSoundtrackTitle || safeAudioUrl)
         ? { title: rawSoundtrackTitle || 'Original Sound', artist: userName || 'Creator', url: safeAudioUrl }
         : undefined;
@@ -200,24 +258,38 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
       const rawPoster = typeof req.body.posterUrl === 'string'
         ? req.body.posterUrl.trim()
         : (typeof req.body.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : '');
-      const safePosterUrl = rawPoster && (rawPoster.startsWith('/') || /^https?:\/\//i.test(rawPoster)) ? rawPoster : undefined;
+      let safePosterUrl: string | undefined;
+      if (rawPoster) {
+        const checkedPoster = validateSafeAssetUrl(rawPoster);
+        if (!checkedPoster.ok) {
+          return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+        }
+        safePosterUrl = checkedPoster.url;
+      }
 
       let probedSize = Number(req.body.fileSize) || 0;
       let probedMime = checked.mimeType;
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 2500);
-        const headRes = await fetch(checked.url, { method: 'HEAD', redirect: 'manual', signal: ctrl.signal }).finally(() => clearTimeout(timer));
-        if (headRes.ok) {
-          const cl = Number(headRes.headers.get('content-length') || 0);
-          if (Number.isFinite(cl) && cl > 0) probedSize = cl;
-          const ct = headRes.headers.get('content-type') || '';
-          if (ct.startsWith('video/') || ct.includes('mpegurl')) {
-            probedMime = ct.split(';')[0].trim();
-          }
+      // Only administrators may trigger server-side outbound metadata HEAD probes, and only after DNS resolution checks.
+      if (req.user?.role === 'admin') {
+        const resolvedRemote = await resolveAndValidateRemoteUrl(checked.url);
+        if (!resolvedRemote.ok) {
+          return res.status(400).json({ success: false, error: resolvedRemote.error });
         }
-      } catch {
-        // Ignore remote HEAD restrictions; URL record still imports cleanly
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 2500);
+          const headRes = await fetch(resolvedRemote.url, { method: 'HEAD', redirect: 'manual', signal: ctrl.signal }).finally(() => clearTimeout(timer));
+          if (headRes.ok) {
+            const cl = Number(headRes.headers.get('content-length') || 0);
+            if (Number.isFinite(cl) && cl > 0) probedSize = cl;
+            const ct = headRes.headers.get('content-type') || '';
+            if (ct.startsWith('video/') || ct.includes('mpegurl')) {
+              probedMime = ct.split(';')[0].trim();
+            }
+          }
+        } catch {
+          // Ignore remote HEAD restrictions; URL record still imports cleanly
+        }
       }
 
       const duration = req.body.duration ? parseFloat(req.body.duration) : undefined;
@@ -240,6 +312,7 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         thumbnailUrl: safePosterUrl || checked.url,
         title,
         caption,
+        visibility: requestedVisibility,
         hashtags: itemHashtags,
         mentions: itemMentions,
         music: musicObj,
@@ -266,12 +339,8 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
     const title = req.body.title || req.body.name || '';
     const caption = req.body.caption || req.body.description || '';
 
-    // Dynamic User Folder: Created completely dynamically based on whatever name or email the real user provides
-    const incomingUserFolder = (userName && userName.trim()) 
-      ? userName.trim().replace(/[\/\\:*?"<>|]/g, '_')
-      : (userEmail ? userEmail.split('@')[0].replace(/[\/\\:*?"<>|]/g, '_') : 'General');
-
-    const folder = (req.body.folder as string) || incomingUserFolder;
+    const incomingUserFolder = sanitizeFolderName(userName || (userEmail ? userEmail.split('@')[0] : 'General'), 'General');
+    const folder = sanitizeFolderName(req.body.folder, incomingUserFolder);
     
     // Extract hashtags (#tag) and mentions (@user) automatically from caption & title
     const fullText = `${title} ${caption}`;
@@ -332,7 +401,17 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         duration = duration || probed.duration;
         sourceShortSide = sourceShortSide || probed.sourceShortSide;
       }
-      const posterUrl = specificMeta.posterUrl || req.body.posterUrl || undefined;
+      const rawItemPoster = specificMeta.posterUrl || req.body.posterUrl;
+      let posterUrl: string | undefined;
+      if (typeof rawItemPoster === 'string' && rawItemPoster.trim()) {
+        const checkedPoster = validateSafeAssetUrl(rawItemPoster.trim());
+        if (!checkedPoster.ok) {
+          const err: any = new Error(`Invalid posterUrl: ${checkedPoster.error}`);
+          err.statusCode = 400;
+          throw err;
+        }
+        posterUrl = checkedPoster.url;
+      }
 
       const perItem = itemDetailsMap[file.originalname] || itemDetailsMap[String(index)] || {};
 
@@ -383,6 +462,15 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
           };
         }
       }
+      if (musicObj?.url) {
+        const checkedAudio = validateSafeAssetUrl(musicObj.url);
+        if (!checkedAudio.ok) {
+          const err: any = new Error(`Invalid audioUrl: ${checkedAudio.error}`);
+          err.statusCode = 400;
+          throw err;
+        }
+        musicObj = { ...musicObj, url: checkedAudio.url };
+      }
 
       const created = db.addMediaFile({
         userId,
@@ -397,6 +485,7 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         fileUrl,
         title: itemTitle || file.originalname,
         caption: itemCaption,
+        visibility: requestedVisibility,
         hashtags: itemHashtags,
         mentions: itemMentions,
         music: musicObj,
@@ -444,7 +533,8 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
     });
   } catch (err: any) {
     console.error('Media upload error:', err);
-    return res.status(500).json({
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({
       success: false,
       error: err.message || 'Internal server error during upload'
     });
@@ -682,20 +772,33 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
     res.setHeader('X-Video-Quality', variant ? quality : 'original');
     res.setHeader('X-Video-Transcoded', variant ? 'true' : 'false');
 
+    const isPrivate = item.visibility === 'private';
     if (variant) {
-      return res.redirect(`${base}/uploads/${encodeURIComponent(variant)}`);
+      const encodedVariant = variant.split('/').map(encodeURIComponent).join('/');
+      const redirectUrl = signUploadUrlPath(`${base}/uploads/${encodedVariant}`, isPrivate);
+      return res.redirect(redirectUrl);
     }
     if (quality !== 'auto') {
       return res.status(409).json({ success: false, error: 'Selected quality is not ready', quality, availableQualities: Object.keys(item.qualityFiles || {}) });
     }
-    if (item.fileUrl && item.fileUrl.startsWith('http') && (!item.storedName || item.storedName.startsWith('external_'))) {
-      return res.redirect(item.fileUrl);
+    if (item.fileUrl && !item.fileUrl.startsWith('/uploads/') && (!item.storedName || item.storedName.startsWith('external_'))) {
+      const safeExternal = validateRemoteMediaUrl(item.fileUrl);
+      if (!safeExternal.ok) {
+        return res.status(400).json({ success: false, error: safeExternal.error });
+      }
+      return res.redirect(safeExternal.url);
     }
     if (item.storedName) {
-      return res.redirect(`${base}/uploads/${encodeURIComponent(item.storedName)}`);
+      const encodedStored = item.storedName.split('/').map(encodeURIComponent).join('/');
+      const redirectUrl = signUploadUrlPath(`${base}/uploads/${encodedStored}`, isPrivate);
+      return res.redirect(redirectUrl);
     }
-    if (item.fileUrl && item.fileUrl.startsWith('http')) {
-      return res.redirect(item.fileUrl);
+    if (item.fileUrl && !item.fileUrl.startsWith('/uploads/')) {
+      const safeExternal = validateRemoteMediaUrl(item.fileUrl);
+      if (!safeExternal.ok) {
+        return res.status(400).json({ success: false, error: safeExternal.error });
+      }
+      return res.redirect(safeExternal.url);
     }
     return res.status(404).json({ success: false, error: 'File not found in storage' });
   } catch (err: any) {
@@ -715,6 +818,9 @@ router.post('/:id/quality/:quality', authenticate, async (req: AuthenticatedRequ
       return res.status(403).json({ success: false, error: 'Not allowed' });
     }
     const quality = req.params.quality;
+    if (!(REAL_QUALITY_LEVELS as readonly string[]).includes(quality)) {
+      return res.status(400).json({ success: false, error: 'Invalid quality' });
+    }
     const fd: FormData | undefined = (req as any)._formData;
     let file: File | undefined;
     fd?.forEach((v) => { if (!file && typeof v !== 'string') file = v as File; });
@@ -763,6 +869,9 @@ router.post('/:id/hls/:quality', authenticate, async (req: AuthenticatedRequest,
     }
 
     const quality = req.params.quality;
+    if (quality !== 'original' && !(REAL_QUALITY_LEVELS as readonly string[]).includes(quality)) {
+      return res.status(400).json({ success: false, error: 'Invalid quality' });
+    }
     const fd: FormData | undefined = (req as any)._formData;
     let playlistText = typeof req.body?.playlist === 'string' ? req.body.playlist : '';
     const segmentFiles: Array<{ filename: string; bytes: Uint8Array }> = [];
@@ -839,28 +948,89 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
       userAvatar, 
       userId,
       hashtags,
-      mentions
+      mentions,
+      visibility
     } = req.body;
 
     const updates: any = {};
     if (title !== undefined) updates.title = String(title).trim();
     if (caption !== undefined) updates.caption = String(caption).trim();
     if (originalName !== undefined) updates.originalName = String(originalName).trim();
-    if (folder !== undefined) updates.folder = String(folder).trim();
-    if (posterUrl !== undefined) updates.posterUrl = posterUrl ? String(posterUrl).trim() : undefined;
-    if (thumbnailUrl !== undefined) updates.thumbnailUrl = thumbnailUrl ? String(thumbnailUrl).trim() : undefined;
+    if (folder !== undefined) updates.folder = sanitizeFolderName(folder, item.folder || 'General');
+    if (visibility !== undefined) {
+      if (!['public', 'private', 'unlisted'].includes(String(visibility))) {
+        return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
+      }
+      updates.visibility = visibility;
+    }
+    if (posterUrl !== undefined) {
+      const cleanPoster = posterUrl ? String(posterUrl).trim() : '';
+      if (cleanPoster) {
+        const checkedPoster = validateSafeAssetUrl(cleanPoster);
+        if (!checkedPoster.ok) {
+          return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+        }
+        updates.posterUrl = checkedPoster.url;
+      } else {
+        updates.posterUrl = undefined;
+      }
+    }
+    if (thumbnailUrl !== undefined) {
+      const cleanThumb = thumbnailUrl ? String(thumbnailUrl).trim() : '';
+      if (cleanThumb) {
+        const checkedThumb = validateSafeAssetUrl(cleanThumb);
+        if (!checkedThumb.ok) {
+          return res.status(400).json({ success: false, error: `Invalid thumbnailUrl: ${checkedThumb.error}` });
+        }
+        updates.thumbnailUrl = checkedThumb.url;
+      } else {
+        updates.thumbnailUrl = undefined;
+      }
+    }
     if (userName !== undefined) updates.userName = String(userName).trim();
-    if (userAvatar !== undefined) updates.userAvatar = String(userAvatar).trim();
+    if (userAvatar !== undefined) {
+      const cleanAvatar = String(userAvatar).trim();
+      if (cleanAvatar) {
+        const checkedAvatar = validateSafeAssetUrl(cleanAvatar);
+        if (!checkedAvatar.ok) {
+          return res.status(400).json({ success: false, error: `Invalid userAvatar: ${checkedAvatar.error}` });
+        }
+        updates.userAvatar = checkedAvatar.url;
+      } else {
+        updates.userAvatar = '';
+      }
+    }
     if (userId !== undefined && req.user!.role === 'admin') updates.userId = String(userId).trim();
 
     // Soundtrack / Audio configuration
     if (music !== undefined) {
-      updates.music = music;
+      if (music && typeof music === 'object' && music.url) {
+        const checkedMusicUrl = validateSafeAssetUrl(String(music.url));
+        if (!checkedMusicUrl.ok) {
+          return res.status(400).json({ success: false, error: `Invalid music URL: ${checkedMusicUrl.error}` });
+        }
+        updates.music = { ...music, url: checkedMusicUrl.url };
+      } else {
+        updates.music = music;
+      }
     } else if (audioUrl !== undefined || soundtrackTitle !== undefined) {
+      let safeAudioUrl = item.music?.url || undefined;
+      if (audioUrl !== undefined) {
+        const cleanAudio = audioUrl ? String(audioUrl).trim() : '';
+        if (cleanAudio) {
+          const checkedAudio = validateSafeAssetUrl(cleanAudio);
+          if (!checkedAudio.ok) {
+            return res.status(400).json({ success: false, error: `Invalid audioUrl: ${checkedAudio.error}` });
+          }
+          safeAudioUrl = checkedAudio.url;
+        } else {
+          safeAudioUrl = undefined;
+        }
+      }
       updates.music = {
         title: soundtrackTitle || item.music?.title || 'Original Sound Track',
         artist: userName || item.userName || 'Masti Creator',
-        url: audioUrl || item.music?.url || undefined
+        url: safeAudioUrl
       };
     }
 
@@ -920,7 +1090,7 @@ router.put('/:id', authenticate, (req: AuthenticatedRequest, res: Response) => {
 });
 
 // 5.1 Set Official Poster / Thumbnail for Media (Audio/Video/Image)
-router.post('/:id/poster', authenticate, upload.single('poster'), (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/poster', authenticate, posterUpload.single('poster'), (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
     const item = db.getMediaById(id);
@@ -941,7 +1111,11 @@ router.post('/:id/poster', authenticate, upload.single('poster'), (req: Authenti
     if (req.file) {
       posterUrl = getPublicFileUrl(req, req.file.filename);
     } else if (req.body.posterUrl) {
-      posterUrl = String(req.body.posterUrl).trim();
+      const checkedPoster = validateSafeAssetUrl(String(req.body.posterUrl).trim());
+      if (!checkedPoster.ok) {
+        return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+      }
+      posterUrl = checkedPoster.url;
     } else if (req.body.posterUrl === null || req.body.posterUrl === '') {
       posterUrl = undefined;
     }

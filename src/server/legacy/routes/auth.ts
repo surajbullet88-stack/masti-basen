@@ -11,7 +11,7 @@ const router = Router();
 // Register new user (strictly standard 'user' role, never 'admin')
 router.post('/register', (req, res) => {
   try {
-    const { name, email, password } = req.body || {};
+    const { name, email, password, username, phoneNumber } = req.body || {};
 
     if (!name || !email || !password) {
       return res.status(400).json({
@@ -37,7 +37,7 @@ router.post('/register', (req, res) => {
 
     const existing = db.findUserByEmail(cleanEmail);
     if (existing) {
-      return res.status(400).json({
+      return res.status(409).json({
         success: false,
         error: 'An account with this email already exists.'
       });
@@ -46,6 +46,8 @@ router.post('/register', (req, res) => {
     const newUser = db.createUser({
       name: String(name).trim(),
       email: cleanEmail,
+      username: typeof username === 'string' ? username : undefined,
+      phoneNumber: typeof phoneNumber === 'string' ? phoneNumber.trim() : undefined,
       password: String(password),
       role: 'user'
     });
@@ -62,14 +64,17 @@ router.post('/register', (req, res) => {
       user: {
         id: newUser.id,
         name: newUser.name,
+        username: newUser.username,
         email: newUser.email,
+        phoneNumber: newUser.phoneNumber,
         role: newUser.role,
         apiKey: newUser.apiKey
       }
     });
   } catch (err: any) {
     console.error('Registration error:', err);
-    return res.status(500).json({
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({
       success: false,
       error: err.message || 'Server error during registration'
     });
@@ -156,6 +161,7 @@ router.post('/google', async (req, res) => {
     const user = db.createUserWithFirebase({
       firebaseUid,
       email,
+      emailVerified: verified.email_verified === true,
       name: verified.name || verified.display_name || req.body?.name,
       avatarUrl: verified.picture || verified.avatar_url,
       phoneNumber: verified.phone_number
@@ -184,7 +190,8 @@ router.post('/google', async (req, res) => {
       }
     });
   } catch (err: any) {
-    return res.status(401).json({
+    const status = Number(err?.statusCode) || 401;
+    return res.status(status).json({
       success: false,
       error: err?.message || 'Invalid Google Firebase token'
     });
@@ -212,10 +219,13 @@ router.post('/phone', async (req, res) => {
       });
     }
 
-    const phoneEmail = verified.email || `phone_${cleanPhone.replace(/\D/g, '')}@mastibash.local`;
+    const phoneEmail = (verified.email && verified.email_verified === true)
+      ? verified.email
+      : `phone_${cleanPhone.replace(/\D/g, '')}@mastibash.local`;
     const user = db.createUserWithFirebase({
       firebaseUid,
       email: phoneEmail,
+      emailVerified: Boolean(verified.email && verified.email_verified === true),
       name: req.body?.name || verified.name || `User ${cleanPhone.slice(-4)}`,
       phoneNumber: cleanPhone
     });
@@ -243,7 +253,8 @@ router.post('/phone', async (req, res) => {
       }
     });
   } catch (err: any) {
-    return res.status(401).json({
+    const status = Number(err?.statusCode) || 401;
+    return res.status(status).json({
       success: false,
       error: err?.message || 'Invalid Firebase phone token'
     });
@@ -256,6 +267,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
     const { firebaseIdToken, token: bodyToken, email, name, username, avatarUrl, userAvatar, bio, socialLinks, followersCount, followingCount } = req.body || {};
 
     let verifiedEmail: string | undefined;
+    let verifiedEmailFlag = false;
     let verifiedUid: string | undefined;
     let verifiedName: string | undefined;
     let verifiedAvatar: string | undefined;
@@ -265,6 +277,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       try {
         const verified = await verifyFirebaseIdToken(rawFbToken);
         verifiedEmail = verified.email?.toLowerCase();
+        verifiedEmailFlag = verified.email_verified === true;
         verifiedUid = verified.user_id || verified.sub;
         verifiedName = verified.name || verified.display_name;
         verifiedAvatar = verified.picture || verified.avatar_url;
@@ -315,6 +328,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
       ? db.createUserWithFirebase({
           firebaseUid: verifiedUid,
           email: cleanEmail,
+          emailVerified: verifiedEmailFlag,
           name: displayName,
           avatarUrl: effectiveAvatar,
           username
@@ -362,7 +376,8 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
     });
   } catch (err: any) {
     console.error('Email sync auth error:', err);
-    return res.status(500).json({
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({
       success: false,
       error: err.message || 'Server error during email authentication'
     });
@@ -468,6 +483,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     let targetPhone = phoneNumber;
     const targetUsername = username;
     let hasVerifiedFirebaseToken = false;
+    let hasVerifiedEmail = false;
 
     const rawToken = firebaseIdToken || token;
     if (rawToken && typeof rawToken === 'string') {
@@ -475,6 +491,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
         const verifiedPayload = await verifyFirebaseIdToken(rawToken);
         targetUid = verifiedPayload.user_id || verifiedPayload.sub;
         targetEmail = verifiedPayload.email || targetEmail;
+        hasVerifiedEmail = Boolean(verifiedPayload.email && verifiedPayload.email_verified === true);
         targetName = verifiedPayload.name || verifiedPayload.display_name || targetName;
         targetAvatar = verifiedPayload.picture || verifiedPayload.avatar_url || targetAvatar;
         targetPhone = verifiedPayload.phone_number || targetPhone;
@@ -503,6 +520,8 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
           error: 'Admin login requires direct Firebase ID token verification.'
         });
       }
+      // Trusted admin API key delegation can explicitly sync non-admin accounts
+      hasVerifiedEmail = Boolean(req.body?.emailVerified === true || existingByEmail);
     }
 
     if (!targetUid && !targetEmail) {
@@ -516,6 +535,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     const existingBeforeSync = targetEmail ? db.findUserByEmail(String(targetEmail).trim().toLowerCase()) : undefined;
     const wasRecoveredFromDeletedFirebase = Boolean(
       existingBeforeSync &&
+      hasVerifiedEmail &&
       existingBeforeSync.firebaseUid &&
       existingBeforeSync.firebaseUid !== effectiveUid
     );
@@ -523,6 +543,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     const user = db.createUserWithFirebase({
       firebaseUid: effectiveUid,
       email: targetEmail,
+      emailVerified: hasVerifiedEmail,
       name: targetName,
       avatarUrl: targetAvatar,
       phoneNumber: targetPhone,
@@ -568,7 +589,8 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     });
   } catch (err: any) {
     console.error('Firebase login error:', err);
-    return res.status(500).json({ success: false, error: err.message || 'Failed to authenticate Firebase user' });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message || 'Failed to authenticate Firebase user' });
   }
 });
 
