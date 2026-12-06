@@ -1,9 +1,21 @@
-// Multer-compatible middleware: reads multipart files from the request and saves them to Lovable Cloud storage.
+import { MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES } from "../services/uploadSafety";
+
+// Multer-compatible middleware: reads multipart files from the request and saves them to storage.
 export type FileFilterCallback = (err: any, accept?: boolean) => void;
 
-type Opts = { storage?: any; fileFilter?: any; limits?: any };
+type Opts = {
+  storage?: any;
+  fileFilter?: any;
+  limits?: {
+    fileSize?: number;
+    files?: number;
+  };
+};
 
 function multer(opts: Opts = {}) {
+  const maxFileSize = opts.limits?.fileSize ?? MAX_UPLOAD_FILE_BYTES;
+  const maxFiles = opts.limits?.files ?? MAX_UPLOAD_FILES;
+
   const run = (pick: (field: string) => boolean, mode: "single" | "many") =>
     async (req: any, _res: any, next: any) => {
       try {
@@ -13,6 +25,15 @@ function multer(opts: Opts = {}) {
         for (const [field, value] of fd.entries()) {
           if (typeof value === "string" || !pick(field)) continue;
           const f = value as File;
+          if (mode === "single" && out.length >= 1) {
+            return next(new Error("Only one file may be uploaded for this field."));
+          }
+          if (out.length >= maxFiles) {
+            return next(new Error(`Too many files uploaded. Maximum allowed per request is ${maxFiles}.`));
+          }
+          if (typeof f.size === "number" && f.size > maxFileSize) {
+            return next(new Error(`Uploaded file exceeds maximum allowed size (${Math.round(maxFileSize / (1024 * 1024))} MB).`));
+          }
           const file: any = {
             fieldname: field,
             originalname: f.name || "file",
