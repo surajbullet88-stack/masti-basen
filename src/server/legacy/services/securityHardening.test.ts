@@ -616,7 +616,25 @@ describe('Full Security Hardening Verification Suite', () => {
       });
       expect(dupPhone.status).toBe(409);
 
-      // Unverified Firebase email cannot link/take over existing account
+      // Registration returns uniform 202 with NO token/apiKey/account for both existing and non-existing emails
+      const regExisting = await callApp('POST', '/api/auth/register', {}, {
+        name: 'Existing Check',
+        email: USER_A_EMAIL,
+        password: 'password123',
+      });
+      const regNew = await callApp('POST', '/api/auth/register', {}, {
+        name: 'Brand New',
+        email: 'brand_new_check@example.com',
+        password: 'password123',
+      });
+      expect(regExisting.status).toBe(202);
+      expect(regNew.status).toBe(202);
+      expect(regExisting.body).toEqual(regNew.body);
+      expect(regExisting.body.token).toBeUndefined();
+      expect(regExisting.body.user).toBeUndefined();
+      expect(db.findUserByEmail('brand_new_check@example.com')).toBeUndefined();
+
+      // Unverified Firebase email cannot link/take over existing account AND returns uniform 403 for existing vs non-existing
       vi.spyOn(firebaseVerify, 'verifyFirebaseIdToken').mockResolvedValueOnce({
         user_id: 'fb_attacker_unverified',
         sub: 'fb_attacker_unverified',
@@ -624,17 +642,43 @@ describe('Full Security Hardening Verification Suite', () => {
         email_verified: false,
         name: 'Unverified Attacker',
       } as any);
-
-      const unverifiedRes = await callApp('POST', '/api/auth/firebase-login', {}, {
-        firebaseIdToken: 'unverified_fb_token',
+      const unverifiedExisting = await callApp('POST', '/api/auth/firebase-login', {}, {
+        firebaseIdToken: 'unverified_fb_token_existing',
       });
-      if (unverifiedRes.status === 200) {
-        expect(unverifiedRes.body.user.id).not.toBe(USER_A_ID);
-        expect(unverifiedRes.body.user.apiKey).not.toBe(USER_A_KEY);
-      } else {
-        expect([401, 403, 409]).toContain(unverifiedRes.status);
-      }
+
+      vi.spyOn(firebaseVerify, 'verifyFirebaseIdToken').mockResolvedValueOnce({
+        user_id: 'fb_attacker_unverified_2',
+        sub: 'fb_attacker_unverified_2',
+        email: 'nonexistent_probe@example.com',
+        email_verified: false,
+        name: 'Unverified Probe',
+      } as any);
+      const unverifiedMissing = await callApp('POST', '/api/auth/firebase-login', {}, {
+        firebaseIdToken: 'unverified_fb_token_missing',
+      });
+
+      expect(unverifiedExisting.status).toBe(403);
+      expect(unverifiedMissing.status).toBe(403);
+      expect(unverifiedExisting.body).toEqual(unverifiedMissing.body);
       expect(db.findUserById(USER_A_ID)?.firebaseUid).toBe('fb_hard_a');
+
+      vi.spyOn(firebaseVerify, 'verifyFirebaseIdToken').mockResolvedValueOnce({
+        user_id: 'fb_sync_unverified_1',
+        sub: 'fb_sync_unverified_1',
+        email: USER_A_EMAIL,
+        email_verified: false,
+      } as any);
+      const syncExisting = await callApp('POST', '/api/auth/email-sync', {}, { firebaseIdToken: 't1' });
+      vi.spyOn(firebaseVerify, 'verifyFirebaseIdToken').mockResolvedValueOnce({
+        user_id: 'fb_sync_unverified_2',
+        sub: 'fb_sync_unverified_2',
+        email: 'nonexistent_sync@example.com',
+        email_verified: false,
+      } as any);
+      const syncMissing = await callApp('POST', '/api/auth/email-sync', {}, { firebaseIdToken: 't2' });
+      expect(syncExisting.status).toBe(403);
+      expect(syncMissing.status).toBe(403);
+      expect(syncExisting.body).toEqual(syncMissing.body);
     });
   });
 
@@ -1068,6 +1112,82 @@ describe('Full Security Hardening Verification Suite', () => {
       expect(feedVideo.videoUrl).toBe('/uploads/pub_a_dance_test.mp4');
       expect(feedVideo.qualityUrls['720p']).toBe('/api/v1/media/stream/med_pub_a?quality=720p');
       expect(JSON.stringify(feedVideo)).not.toContain('localhost');
+    });
+  });
+
+  it('revokes previously issued private-video signed links via revoke-links, DELETE /links, and private save', async () => {
+    await withIsolatedDb(async () => {
+      fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
+      const privFile = path.join(LOCAL_UPLOADS_DIR, 'priv_a_secret_test.mp4');
+      fs.writeFileSync(privFile, Buffer.from('00000018ftypmp42private', 'utf-8'));
+
+      const stateFile = '/tmp/mastibase_state.json';
+      const hadState = fs.existsSync(stateFile);
+      const prevDisk = hadState ? fs.readFileSync(stateFile, 'utf-8') : null;
+      fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+      try {
+        const tokenA = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+        const tokenB = signUserToken({ id: USER_B_ID, email: USER_B_EMAIL, role: 'user' });
+        const authA = { Authorization: `Bearer ${tokenA}` };
+        const authB = { Authorization: `Bearer ${tokenB}` };
+
+        // Non-owner cannot revoke another user's private video links
+        expect((await callApp('POST', '/api/v1/media/med_priv_a/revoke-links', authB)).status).toBe(403);
+        expect((await callApp('POST', '/api/videos/med_priv_a/revoke-links', authB)).status).toBe(403);
+
+        const toAbs = (u: string) => (u.startsWith('http') ? u : `https://test.local${u}`);
+
+        // 1. Fetch signed URL -> works initially (200)
+        const d1 = await callApp('GET', '/api/v1/media/med_priv_a', authA);
+        expect(d1.status).toBe(200);
+        const link1: string = d1.body.data.videoUrl;
+        expect(link1).toContain('?st=');
+        expect((await handleLegacy(new Request(toAbs(link1)))).status).toBe(200);
+
+        // 2. POST /api/v1/media/:id/revoke-links -> invalidates link1 (403), issues working link2 (200)
+        const rev1 = await callApp('POST', '/api/v1/media/med_priv_a/revoke-links', authA);
+        expect(rev1.status).toBe(200);
+        expect(rev1.body.tokenVersion).toBe(2);
+        const link2: string = rev1.body.data.videoUrl;
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        expect((await handleLegacy(new Request(toAbs(link1)))).status).toBe(403);
+        expect((await handleLegacy(new Request(toAbs(link2)))).status).toBe(200);
+
+        // 3. DELETE /api/v1/media/:id/links -> invalidates link2 (403), issues working link3 (200)
+        const rev2 = await callApp('DELETE', '/api/v1/media/med_priv_a/links', authA);
+        expect(rev2.status).toBe(200);
+        expect(rev2.body.tokenVersion).toBe(3);
+        const link3: string = rev2.body.data.videoUrl;
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        expect((await handleLegacy(new Request(toAbs(link2)))).status).toBe(403);
+        expect((await handleLegacy(new Request(toAbs(link3)))).status).toBe(200);
+
+        // 4. POST /api/videos/:id/revoke-links -> invalidates link3 (403), issues working link4 (200)
+        const rev3 = await callApp('POST', '/api/videos/med_priv_a/revoke-links', authA);
+        expect(rev3.status).toBe(200);
+        expect(rev3.body.tokenVersion).toBe(4);
+        const link4: string = rev3.body.data.videoUrl;
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        expect((await handleLegacy(new Request(toAbs(link3)))).status).toBe(403);
+        expect((await handleLegacy(new Request(toAbs(link4)))).status).toBe(200);
+
+        // 5. Saving private settings via PUT /api/v1/media/:id rotates tokenVersion automatically too
+        const rev4 = await callApp('PUT', '/api/v1/media/med_priv_a', authA, { visibility: 'private' });
+        expect(rev4.status).toBe(200);
+        const link5: string = rev4.body.data.videoUrl;
+        fs.writeFileSync(stateFile, JSON.stringify(db.__snapshot()));
+
+        expect((await handleLegacy(new Request(toAbs(link4)))).status).toBe(403);
+        expect((await handleLegacy(new Request(toAbs(link5)))).status).toBe(200);
+      } finally {
+        if (fs.existsSync(privFile)) fs.unlinkSync(privFile);
+        if (prevDisk !== null) fs.writeFileSync(stateFile, prevDisk);
+        else if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
+      }
     });
   });
 });

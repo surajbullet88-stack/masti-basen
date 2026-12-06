@@ -520,6 +520,7 @@ describe('social action persistence after reopening', () => {
       db.createUserWithFirebase({
         firebaseUid: 'fb_real_fan_01',
         email: 'realfan01@example.com',
+        emailVerified: true,
         name: 'Real Fan One',
         avatarUrl: 'https://cdn.example.com/fan1.jpg',
       });
@@ -559,6 +560,7 @@ describe('social action persistence after reopening', () => {
       const fan2 = db.createUserWithFirebase({
         firebaseUid: 'fb_real_fan_02',
         email: 'realfan02@example.com',
+        emailVerified: true,
         name: 'Real Fan Two',
         avatarUrl: 'https://cdn.example.com/fan2.jpg',
       });

@@ -630,8 +630,8 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
         expect(earnRes.body.error).toBe(expectedErr);
       }
 
-      // Admin withdrawal self-approval ('completed' and 'approved') must return 403
-      for (const status of ['completed', 'approved']) {
+      // Admin withdrawal self-approval/self-rejection ('completed', 'approved', 'rejected') & self-deletion must return 403
+      for (const status of ['completed', 'approved', 'rejected']) {
         const selfPayoutRes = await callApp('POST', '/api/admin/payouts/pay_admin_1/status', adminAuth, {
           status,
           transactionRef: 'SELF_UTR',
@@ -639,8 +639,21 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
         expect(selfPayoutRes.status).toBe(403);
         expect(selfPayoutRes.body.error).toBe(expectedErr);
       }
+      expect(db.getMonetizationData(ADMIN_ID).walletBalance).toBe(5000);
 
-      // Admin self-verification (blue tick) must return 403, while verifying other creators succeeds
+      const selfDeleteRes = await callApp('DELETE', '/api/admin/payouts/pay_admin_1', adminAuth);
+      expect(selfDeleteRes.status).toBe(403);
+      expect(selfDeleteRes.body.error).toBe(expectedErr);
+
+      const bulkSelfDeleteRes = await callApp('POST', '/api/admin/payouts/bulk-delete', adminAuth, {
+        ids: ['pay_b_1', 'pay_admin_1'],
+      });
+      expect(bulkSelfDeleteRes.status).toBe(403);
+      expect(bulkSelfDeleteRes.body.error).toBe(expectedErr);
+      expect(db.__snapshot().payouts.some((p: any) => p.id === 'pay_admin_1')).toBe(true);
+      expect(db.__snapshot().payouts.some((p: any) => p.id === 'pay_b_1')).toBe(true);
+
+      // Admin self-verification (blue tick) and bulk self-verification must return 403, while verifying other creators succeeds
       for (const selfTarget of [ADMIN_ID, ADMIN_EMAIL]) {
         const selfVerifyRes = await callApp('POST', `/api/admin/users/${selfTarget}/verification`, adminAuth, {
           isVerified: true,
@@ -648,11 +661,31 @@ describe('Security isolation, payout protection & Firebase deleted-account recov
         expect(selfVerifyRes.status).toBe(403);
         expect(selfVerifyRes.body.error).toBe(expectedErr);
       }
+      const adminActor = db.findUserById(ADMIN_ID);
+      expect(() => db.bulkSetVerification([CREATOR_B_ID, ADMIN_ID], true, adminActor)).toThrow(expectedErr);
+      expect(db.findUserById(ADMIN_ID)?.isVerified).toBeFalsy();
+      expect(() => db.verifyPayoutPan('pay_admin_1', true, 'verified', adminActor)).toThrow(expectedErr);
+
       const otherVerifyRes = await callApp('POST', `/api/admin/users/${CREATOR_B_ID}/verification`, adminAuth, {
         isVerified: true,
       });
       expect(otherVerifyRes.status).toBe(200);
       expect(otherVerifyRes.body.data.isVerified).toBe(true);
+
+      // Client-supplied panVerified/panVerificationStatus on payout setup or withdrawal request must be ignored
+      const forgedKycPayout = await callApp('POST', '/api/v1/social/monetization/payout', authA, {
+        amount: 100,
+        method: 'upi',
+        upiId: 'creator_a@oksbi',
+        accountHolderName: 'Creator A',
+        panNumber: 'ABCDE1234F',
+        panHolderName: 'Creator A',
+        panVerified: true,
+        panVerificationStatus: 'verified',
+      });
+      expect(forgedKycPayout.status).toBe(201);
+      expect(forgedKycPayout.body.payout.panVerified).toBe(false);
+      expect(forgedKycPayout.body.payout.panVerificationStatus).toBe('pending');
 
       // Admin CAN still customize rates, credit earnings, and approve payouts for OTHER creators
       const otherRate = await callApp('POST', `/api/social/monetization/control/${CREATOR_A_ID}`, adminAuth, {

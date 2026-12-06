@@ -25,6 +25,7 @@ function withIsolatedDb<T>(fn: () => Promise<T> | T): Promise<T> {
         id: ADMIN_ID,
         name: 'Admin Owner',
         email: ADMIN_EMAIL,
+        emailVerified: true,
         role: 'admin',
         apiKey: ADMIN_API_KEY,
         monetizationStatus: 'active',
@@ -34,6 +35,7 @@ function withIsolatedDb<T>(fn: () => Promise<T> | T): Promise<T> {
         id: CREATOR_A_ID,
         name: 'Creator A',
         email: CREATOR_A_EMAIL,
+        emailVerified: true,
         role: 'user',
         apiKey: CREATOR_A_KEY,
         monetizationStatus: 'active',
@@ -43,6 +45,7 @@ function withIsolatedDb<T>(fn: () => Promise<T> | T): Promise<T> {
         id: CREATOR_B_ID,
         name: 'Creator B',
         email: CREATOR_B_EMAIL,
+        emailVerified: true,
         role: 'user',
         apiKey: CREATOR_B_KEY,
         monetizationStatus: 'active',
@@ -131,6 +134,22 @@ const adminBearer = () =>
 const creatorBearer = (id: string, email: string) =>
   jwt.sign({ id, email, role: 'user' }, getJwtSecret(), { expiresIn: '1h' });
 
+function createVerifiedViewer(idSuffix: string) {
+  const email = `verified_${idSuffix}@example.com`;
+  const user = db.createUser({
+    name: `Verified Viewer ${idSuffix}`,
+    email,
+    password: 'verified-viewer-password',
+    role: 'user',
+  });
+  const stored = db.findUserById(user.id) as any;
+  if (stored) {
+    stored.emailVerified = true;
+    stored.authProvider = 'google';
+  }
+  return user;
+}
+
 describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
   it('blocks non-admin callers from creating, editing, pausing, or cancelling challenges', async () => {
     await withIsolatedDb(async () => {
@@ -215,7 +234,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         isOriginal: false,
       });
       for (let i = 0; i < 10; i++) {
-        db.recordMediaView(nonOriginal.id, `viewer_${i}`);
+        db.recordMediaView(nonOriginal.id, createVerifiedViewer(`nonorig_${i}`).id, { watchTimeSec: 5, skipped: false });
       }
 
       // 2 Original videos uploaded inside active window
@@ -249,8 +268,12 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       });
 
       // Give vid1 = 7 views, vid2 = 2 views (Total = 9 >= 8, BUT vid2 < 3 viewsPerVideoTarget!)
-      for (let i = 0; i < 7; i++) db.recordMediaView(vid1.id, `v1_${i}`);
-      for (let i = 0; i < 2; i++) db.recordMediaView(vid2.id, `v2_${i}`);
+      for (let i = 0; i < 7; i++) {
+        db.recordMediaView(vid1.id, createVerifiedViewer(`v1_${i}`).id, { watchTimeSec: 5, skipped: false });
+      }
+      for (let i = 0; i < 2; i++) {
+        db.recordMediaView(vid2.id, createVerifiedViewer(`v2_${i}`).id, { watchTimeSec: 5, skipped: false });
+      }
 
       const midStatus = await invoke('GET', '/api/v1/challenges/my', {
         headers: { authorization: `Bearer ${creatorBearer(CREATOR_A_ID, CREATOR_A_EMAIL)}` },
@@ -270,10 +293,10 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(crossUser.status).toBe(403);
 
       // 3rd view on vid2 satisfies BOTH per-video target (>=3) and total target (>=8) -> auto credits ₹250!
-      db.recordMediaView(vid2.id, 'v2_3');
+      db.recordMediaView(vid2.id, createVerifiedViewer('v2_3').id, { watchTimeSec: 5, skipped: false });
 
       // Further views + manual verify MUST NOT double-credit!
-      db.recordMediaView(vid2.id, 'v2_4');
+      db.recordMediaView(vid2.id, createVerifiedViewer('v2_4').id, { watchTimeSec: 5, skipped: false });
       const dupVerify = await invoke('POST', `/api/v1/challenges/${challengeId}/verify`, {
         headers: { authorization: `Bearer ${creatorBearer(CREATOR_A_ID, CREATOR_A_EMAIL)}` },
       });
@@ -348,8 +371,8 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         folder: 'Creator_A',
         isOriginal: true,
       });
-      db.recordMediaView(freshVid.id, 'u1');
-      db.recordMediaView(freshVid.id, 'u2');
+      db.recordMediaView(freshVid.id, createVerifiedViewer('u1').id, { watchTimeSec: 5, skipped: false });
+      db.recordMediaView(freshVid.id, createVerifiedViewer('u2').id, { watchTimeSec: 5, skipped: false });
 
       expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(100);
 
@@ -411,9 +434,9 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         folder: 'Creator_B',
         isOriginal: true,
       });
-      db.recordMediaView(vidB.id, 'vb_1');
-      db.recordMediaView(vidB.id, 'vb_2');
-      db.recordMediaView(vidB.id, 'vb_3');
+      db.recordMediaView(vidB.id, createVerifiedViewer('vb_1').id, { watchTimeSec: 5, skipped: false });
+      db.recordMediaView(vidB.id, createVerifiedViewer('vb_2').id, { watchTimeSec: 5, skipped: false });
+      db.recordMediaView(vidB.id, createVerifiedViewer('vb_3').id, { watchTimeSec: 5, skipped: false });
       expect(db.getMonetizationData(CREATOR_B_ID).walletBalance).toBe(50);
 
       // Even direct /verify must reject non-monetized user
@@ -653,6 +676,114 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(finalProgress.body.challenges[0].progress.bonusCredited).toBe(true);
       expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(350);
       expect(db.getMonetizationData(ADMIN_ID).walletBalance).toBe(5000);
+    });
+  });
+
+  it('blocks self-registered unverified accounts and blind/sub-2s /api/social/view pings from earning challenge views while allowing Firebase/phone-verified viewers', async () => {
+    await withIsolatedDb(async () => {
+      const now = Date.now();
+      const createRes = await invoke('POST', '/api/v1/challenges', {
+        headers: { authorization: `Bearer ${adminBearer()}` },
+        body: {
+          challengeName: 'Verified Viewers Only Challenge',
+          targetMode: 'single',
+          targetUserId: CREATOR_A_ID,
+          originalVideosTarget: 1,
+          viewsPerVideoTarget: 2,
+          totalViewsTarget: 2,
+          startsAt: new Date(now - 60_000).toISOString(),
+          expiresAt: new Date(now + 86_400_000).toISOString(),
+          bonusAmount: 250,
+          status: 'active',
+        },
+      });
+      expect(createRes.status).toBe(201);
+
+      const vidA = db.addMediaFile({
+        userId: CREATOR_A_ID,
+        userEmail: CREATOR_A_EMAIL,
+        userName: 'Creator A',
+        originalName: 'verified_only.mp4',
+        storedName: 'verified_only.mp4',
+        mediaType: 'video',
+        mimeType: 'video/mp4',
+        fileSize: 2048,
+        fileUrl: '/uploads/verified_only.mp4',
+        tags: ['short'],
+        folder: 'Creator_A',
+        isOriginal: true,
+      });
+
+      // 1. Open registration does NOT create an account or mint token/apiKey
+      const regRes = await invoke('POST', '/api/auth/register', {
+        body: {
+          name: 'Sybil Bot 1',
+          email: 'sybil1@example.com',
+          password: 'password123',
+        },
+      });
+      expect(regRes.status).toBe(202);
+      expect(regRes.body.verificationRequired).toBe(true);
+      expect(regRes.body.token).toBeUndefined();
+      expect(regRes.body.user).toBeUndefined();
+      expect(db.findUserByEmail('sybil1@example.com')).toBeUndefined();
+
+      // 2. Unverified account (emailVerified: false) CANNOT contribute challenge_view_events even with watchTimeSec >= 2
+      const unverifiedUser = db.createUser({
+        name: 'Unverified User',
+        email: 'unverified_viewer@example.com',
+        password: 'password123',
+        role: 'user',
+      });
+      const unverifiedToken = creatorBearer(unverifiedUser.id, unverifiedUser.email);
+      const unverifiedPing = await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${unverifiedToken}` },
+        body: { mediaId: vidA.id, watchTimeSec: 12, skipped: false },
+      });
+      expect(unverifiedPing.status).toBe(200);
+      expect(db.__snapshot().challenge_view_events).toHaveLength(0);
+
+      // 3. Unknown viewer string cannot record challenge view event
+      db.recordMediaView(vidA.id, 'synthetic_unknown_viewer', { watchTimeSec: 10, skipped: false });
+      expect(db.__snapshot().challenge_view_events).toHaveLength(0);
+
+      // 4. Verified user submitting blind ping without watchTimeSec or < 2s watchTimeSec records 0 challenge_view_events
+      const verifiedTokenB = creatorBearer(CREATOR_B_ID, CREATOR_B_EMAIL);
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${verifiedTokenB}` },
+        body: { mediaId: vidA.id },
+      });
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${verifiedTokenB}` },
+        body: { mediaId: vidA.id, watchTimeSec: 1.8, skipped: false },
+      });
+      expect(db.__snapshot().challenge_view_events).toHaveLength(0);
+      expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(100);
+
+      // 5. Email-verified viewer + phone-verified viewer with watchTimeSec >= 2 count cleanly and credit bonus
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${verifiedTokenB}` },
+        body: { mediaId: vidA.id, watchTimeSec: 3.5, skipped: false },
+      });
+
+      const phoneVerified = db.createUser({
+        name: 'Phone Viewer',
+        email: 'phone_919999888877@phone.mastibase.app',
+        password: 'password123',
+        phoneNumber: '+919999888877',
+        role: 'user',
+      });
+      const phoneStored = db.findUserById(phoneVerified.id) as any;
+      phoneStored.firebaseUid = 'fb_phone_viewer_1';
+      phoneStored.authProvider = 'phone';
+      const phoneToken = creatorBearer(phoneVerified.id, phoneVerified.email);
+      await invoke('POST', '/api/social/view', {
+        headers: { authorization: `Bearer ${phoneToken}` },
+        body: { mediaId: vidA.id, watchTimeSec: 4, skipped: false },
+      });
+
+      expect(db.__snapshot().challenge_view_events).toHaveLength(2);
+      expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(350);
     });
   });
 });
