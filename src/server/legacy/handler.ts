@@ -546,8 +546,12 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
   const headers: Record<string, string> = {};
   request.headers.forEach((v, k) => (headers[k.toLowerCase()] = v));
-  headers["host"] = url.host;
-  headers["x-forwarded-proto"] = url.protocol.replace(":", "");
+  if (!headers["host"]) {
+    headers["host"] = url.host;
+  }
+  if (!headers["x-forwarded-proto"]) {
+    headers["x-forwarded-proto"] = url.protocol.replace(":", "");
+  }
 
   const query: Record<string, any> = {};
   url.searchParams.forEach((v, k) => {
@@ -579,6 +583,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
   const executeWithDb = async (): Promise<Response> => {
     const allowSupabaseWrite = await loadDbState();
+    schedulePendingVideosSweep(storageBridge);
 
     const req: any = {
       method: request.method,

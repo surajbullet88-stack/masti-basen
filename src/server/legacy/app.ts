@@ -21,7 +21,7 @@ const PORT = 3000;
 
 // Helper to build API Root Discovery Payload
 const getApiRootDiscovery = (req: express.Request) => {
-  const baseUrl = getTrustedBaseUrl(req);
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
   const admob = db.getAdMobConfig();
   const stats = db.getStats();
 
@@ -217,7 +217,7 @@ app.get(['/api/v1/download-updates', '/api/download-updates'], authenticate, req
 
 // JSON list of all updated files with per-file download links
 app.get(['/api/v1/updated-files', '/api/updated-files'], authenticate, requireAdmin, (req, res) => {
-  const baseUrl = getTrustedBaseUrl(req);
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
   const files = Array.from(ALLOWED_UPDATE_FILES).map((filePath) => ({
     path: filePath,
     downloadUrl: `${baseUrl}/api/download-updates?file=${encodeURIComponent(filePath)}`,

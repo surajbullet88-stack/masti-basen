@@ -19,6 +19,10 @@ import {
 import { validateSafeAssetUrl, validateRemoteMediaUrl } from './services/urlSafety';
 import { resolveContainedPath, sanitizeFolderName } from './services/uploadSafety';
 import { normalizeStorageKey } from './services/videoQuality';
+import { normalizeMediaBaseUrl } from './middleware/auth';
+
+export const SELF_TARGET_ADMIN_ERROR =
+  'Admins cannot modify, credit, bonus, or approve payouts for their own account';
 
 function getNodeFs(): typeof import('node:fs') | null {
   try {
@@ -612,6 +616,7 @@ class Database {
       add(user.id);
       add(user.firebaseUid);
       add(user.email);
+      add(user.username);
       if (Array.isArray((user as any).previousIds)) {
         for (const pid of (user as any).previousIds) {
           add(pid);
@@ -619,6 +624,100 @@ class Database {
       }
     }
     return aliases;
+  }
+
+  isSelfTarget(
+    actingUser?: { id?: string; email?: string; firebaseUid?: string; username?: string } | null,
+    targetIdentifierOrObj?:
+      | string
+      | User
+      | {
+          id?: string;
+          userId?: string;
+          targetUserId?: string;
+          email?: string;
+          userEmail?: string;
+          gmailAddress?: string;
+          firebaseUid?: string;
+          uid?: string;
+          username?: string;
+        }
+      | null
+  ): boolean {
+    if (!actingUser || !targetIdentifierOrObj) return false;
+    const actingDbUser =
+      (actingUser.id ? this.findUserByIdentifier(actingUser.id) : undefined) ||
+      (actingUser.email ? this.findUserByEmail(actingUser.email) : undefined) ||
+      (actingUser.firebaseUid ? this.findUserByFirebaseUid(actingUser.firebaseUid) : undefined);
+
+    const actingAliases = this.getUserAliasIds(actingDbUser, actingUser.id);
+    const addActorVal = (val?: string) => {
+      const clean = String(val || '').trim().toLowerCase();
+      if (clean && clean !== 'usr_anonymous' && clean !== 'anonymous') {
+        actingAliases.add(clean);
+      }
+    };
+    addActorVal(actingUser.id);
+    addActorVal(actingUser.email);
+    addActorVal(actingUser.firebaseUid);
+    addActorVal(actingUser.username);
+    if (actingAliases.size === 0) return false;
+
+    if (typeof targetIdentifierOrObj === 'string') {
+      const raw = targetIdentifierOrObj.trim();
+      if (!raw) return false;
+      if (actingAliases.has(raw.toLowerCase())) return true;
+      const targetDbUser = this.findUserByIdentifier(raw) || (raw.includes('@') ? this.findUserByEmail(raw) : undefined);
+      if (!targetDbUser) return false;
+      const targetAliases = this.getUserAliasIds(targetDbUser, raw);
+      for (const a of targetAliases) {
+        if (actingAliases.has(a)) return true;
+      }
+      return false;
+    }
+
+    const candidates = [
+      targetIdentifierOrObj.id,
+      (targetIdentifierOrObj as any).userId,
+      (targetIdentifierOrObj as any).targetUserId,
+      targetIdentifierOrObj.email,
+      (targetIdentifierOrObj as any).userEmail,
+      (targetIdentifierOrObj as any).gmailAddress,
+      targetIdentifierOrObj.firebaseUid,
+      (targetIdentifierOrObj as any).uid,
+      targetIdentifierOrObj.username,
+    ];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const clean = String(candidate).trim();
+      if (!clean) continue;
+      if (actingAliases.has(clean.toLowerCase())) return true;
+      const targetDbUser = this.findUserByIdentifier(clean) || (clean.includes('@') ? this.findUserByEmail(clean) : undefined);
+      if (targetDbUser) {
+        const targetAliases = this.getUserAliasIds(targetDbUser, clean);
+        for (const a of targetAliases) {
+          if (actingAliases.has(a)) return true;
+        }
+      }
+    }
+    if (Array.isArray((targetIdentifierOrObj as any).previousIds)) {
+      for (const pid of (targetIdentifierOrObj as any).previousIds) {
+        if (pid && actingAliases.has(String(pid).trim().toLowerCase())) return true;
+      }
+    }
+    return false;
+  }
+
+  isPayoutOwnedByUser(
+    payout: PayoutTransaction | undefined | null,
+    actingUser?: { id?: string; email?: string; firebaseUid?: string; username?: string } | null
+  ): boolean {
+    if (!payout || !actingUser) return false;
+    return this.isSelfTarget(actingUser, {
+      userId: payout.userId,
+      userEmail: payout.userEmail,
+      gmailAddress: payout.gmailAddress,
+    });
   }
 
   ensureAppUser(params: { userId?: string; firebaseUid?: string; userName?: string; userAvatar?: string; email?: string; bio?: string; socialLinks?: any }): User | undefined {
@@ -2831,37 +2930,86 @@ class Database {
     const media = this.getMediaById(mediaId);
     if (!media) return { viewsCount: 0, earningsEarned: 0 };
 
+    const hasExplicitWatchTime =
+      telemetry?.watchTimeSec !== undefined &&
+      telemetry?.watchTimeSec !== null &&
+      Number.isFinite(Number(telemetry.watchTimeSec));
     const isPureEarlySkip =
       telemetry?.skipped === true &&
-      telemetry?.watchTimeSec !== undefined &&
-      Number(telemetry.watchTimeSec) < 1.5;
+      (!hasExplicitWatchTime || Number(telemetry.watchTimeSec) < 1.5);
 
     let updatedTotalEarnings: number | undefined;
 
     if (!isPureEarlySkip) {
       media.viewsCount = (media.viewsCount || 0) + 1;
 
-      if (media.mediaType === 'video') {
+      const ownerIdentifier = media.userId || media.userEmail;
+      const ownerUser = ownerIdentifier ? this.findUserByIdentifier(ownerIdentifier) : undefined;
+      const creatorId = ownerUser?.id || this.resolveCanonicalUserId(ownerIdentifier || 'usr_anonymous');
+      const creatorAliases = this.getUserAliasIds(ownerUser, ownerIdentifier || creatorId);
+      if (media.userEmail) creatorAliases.add(media.userEmail.toLowerCase());
+
+      const rawViewer =
+        viewerId && viewerId !== 'usr_anonymous' && viewerId !== 'anonymous'
+          ? String(viewerId).trim()
+          : '';
+      const viewerUser = rawViewer ? this.findUserByIdentifier(rawViewer) : undefined;
+      const canonicalViewerId = rawViewer
+        ? (viewerUser?.id || this.resolveCanonicalUserId(rawViewer))
+        : '';
+      const viewerAliases = rawViewer ? this.getUserAliasIds(viewerUser, rawViewer) : new Set<string>();
+
+      const isSelfView = Boolean(
+        canonicalViewerId &&
+        (creatorAliases.has(canonicalViewerId.toLowerCase()) ||
+          Array.from(viewerAliases).some(a => creatorAliases.has(a)))
+      );
+
+      if (
+        media.mediaType === 'video' &&
+        canonicalViewerId &&
+        !isSelfView &&
+        ownerUser?.role !== 'admin'
+      ) {
         if (!Array.isArray(this.data.challenge_view_events)) {
           this.data.challenge_view_events = [];
         }
-        this.data.challenge_view_events.push({
-          id: 'cve_' + uuidv4().slice(0, 10),
-          mediaId: media.id,
-          creatorId: this.resolveCanonicalUserId(media.userId || media.userEmail || 'usr_anonymous'),
-          viewerId: viewerId ? this.resolveCanonicalUserId(viewerId) : undefined,
-          isOriginal: this.isMediaOriginalVideo(media),
-          viewedAt: new Date().toISOString(),
+        const nowMs = Date.now();
+        const dedupeWindowMs = 24 * 60 * 60 * 1000;
+        const alreadyCountedIn24h = this.data.challenge_view_events.some(ev => {
+          if (ev.mediaId !== media.id) return false;
+          const evMs = Date.parse(ev.viewedAt);
+          if (!Number.isFinite(evMs) || nowMs - evMs >= dedupeWindowMs || evMs - nowMs >= dedupeWindowMs) {
+            return false;
+          }
+          const rawEvViewer = String(ev.viewerId || '').trim();
+          if (!rawEvViewer) return false;
+          const evViewerUser = this.findUserByIdentifier(rawEvViewer);
+          const evViewerCanonical = (evViewerUser?.id || this.resolveCanonicalUserId(rawEvViewer)).toLowerCase();
+          return (
+            evViewerCanonical === canonicalViewerId.toLowerCase() ||
+            viewerAliases.has(rawEvViewer.toLowerCase()) ||
+            viewerAliases.has(evViewerCanonical)
+          );
         });
-        if (this.data.challenge_view_events.length > 50000) {
-          this.data.challenge_view_events = this.data.challenge_view_events.slice(-50000);
+
+        if (!alreadyCountedIn24h) {
+          this.data.challenge_view_events.push({
+            id: 'cve_' + uuidv4().slice(0, 10),
+            mediaId: media.id,
+            creatorId,
+            viewerId: canonicalViewerId,
+            isOriginal: this.isMediaOriginalVideo(media),
+            viewedAt: new Date(nowMs).toISOString(),
+          });
+          if (this.data.challenge_view_events.length > 50000) {
+            this.data.challenge_view_events = this.data.challenge_view_events.slice(-50000);
+          }
         }
       }
 
-      const ownerIdentifier = media.userId || media.userEmail;
       if (ownerIdentifier) {
-        const ownerUser = this.findUserByIdentifier(ownerIdentifier);
-        if (media.mediaType === 'video' && ownerUser) {
+        if (media.mediaType === 'video' && ownerUser && ownerUser.role !== 'admin') {
           try {
             this.evaluateActiveChallengesForUser(ownerUser.id);
           } catch (err) {
@@ -2884,7 +3032,13 @@ class Database {
   creditUserEarnings(
     userIdOrEmail: string,
     amount: number,
-    options?: { respectMonetizationStatus?: boolean; userName?: string; email?: string; firebaseUid?: string }
+    options?: {
+      respectMonetizationStatus?: boolean;
+      userName?: string;
+      email?: string;
+      firebaseUid?: string;
+      actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string; role?: string };
+    }
   ): { credited: number; totalEarnings: number; monetization: MonetizationData } {
     const cleanAmount = Number(amount);
     if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
@@ -2905,6 +3059,11 @@ class Database {
     }
     if (!user) {
       throw new Error('User not found for earnings credit.');
+    }
+    if (options?.actingAdmin && this.isSelfTarget(options.actingAdmin, user)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
     }
 
     const before = this.getMonetizationData(user.id);
@@ -3469,10 +3628,20 @@ class Database {
     note?: string;
     bankDetails?: PayoutBankKycDetails;
     payoutSetup?: PayoutBankKycDetails;
-  }): MonetizationData {
+  }, actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string; role?: string }): MonetizationData {
+    if (actingAdmin && this.isSelfTarget(actingAdmin, userIdOrEmail)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
+    }
     let user = this.findUserByIdentifier(userIdOrEmail);
     if (!user && userIdOrEmail.includes('@')) {
       user = this.findUserByEmail(userIdOrEmail);
+    }
+    if (actingAdmin && user && this.isSelfTarget(actingAdmin, user)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
     }
     if (!user) {
       const randomKey = 'mb_live_' + uuidv4().replace(/-/g, '').slice(0, 24);
@@ -3614,13 +3783,26 @@ class Database {
   } {
     let targetUsers: User[] = [];
     if (params.applyToAll) {
-      const nonAdmins = this.data.users.filter(u => u.role !== 'admin');
-      targetUsers = nonAdmins.length > 0 ? nonAdmins : [...this.data.users];
+      targetUsers = this.data.users.filter(
+        u => u.role !== 'admin' && !(adminActorId && this.isSelfTarget({ id: adminActorId }, u))
+      );
     } else if (Array.isArray(params.userIds) && params.userIds.length > 0) {
       const seen = new Set<string>();
       for (const rawId of params.userIds) {
-        const found = this.findUserByIdentifier(String(rawId || '').trim());
+        const cleanId = String(rawId || '').trim();
+        if (!cleanId) continue;
+        if (adminActorId && this.isSelfTarget({ id: adminActorId }, cleanId)) {
+          const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+          err.statusCode = 403;
+          throw err;
+        }
+        const found = this.findUserByIdentifier(cleanId);
         if (found && !seen.has(found.id)) {
+          if (adminActorId && this.isSelfTarget({ id: adminActorId }, found)) {
+            const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+            err.statusCode = 403;
+            throw err;
+          }
           seen.add(found.id);
           targetUsers.push(found);
         }
@@ -4338,13 +4520,33 @@ class Database {
     };
   }
 
-  updatePayoutStatus(payoutId: string, status: 'completed' | 'rejected', transactionRef?: string, adminMessage?: string): PayoutTransaction {
+  updatePayoutStatus(
+    payoutId: string,
+    status: 'completed' | 'rejected' | 'approved',
+    transactionRef?: string,
+    adminMessage?: string,
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string }
+  ): PayoutTransaction {
     const payout = this.data.payouts.find(p => p.id === payoutId);
     if (!payout) {
-      throw new Error('Payout request not found.');
+      const err: any = new Error('Payout request not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    if ((status === 'completed' || status === 'approved') && actingAdmin && this.isPayoutOwnedByUser(payout, actingAdmin)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
+    }
+    if (status !== 'completed' && status !== 'rejected') {
+      const err: any = new Error("Status must be 'completed' or 'rejected'");
+      err.statusCode = 400;
+      throw err;
     }
     if (payout.status !== 'pending') {
-      throw new Error(`Payout request already ${payout.status}.`);
+      const err: any = new Error(`Payout request already ${payout.status}.`);
+      err.statusCode = 400;
+      throw err;
     }
 
     const nowIso = new Date().toISOString();
@@ -5350,15 +5552,11 @@ class Database {
       const isSaved = viewerSavedIds.has(video.id);
       const isFollowing = meta.isFollowing;
 
-      let fullVideoUrl = video.fileUrl || '';
-      if (fullVideoUrl.startsWith('/') && baseUrl) {
-        fullVideoUrl = `${baseUrl}${fullVideoUrl}`;
-      }
-
-      let fullThumbnailUrl = video.posterUrl || video.thumbnailUrl || video.fileUrl || '';
-      if (fullThumbnailUrl.startsWith('/') && baseUrl) {
-        fullThumbnailUrl = `${baseUrl}${fullThumbnailUrl}`;
-      }
+      const fullVideoUrl = normalizeMediaBaseUrl(video.fileUrl || '', baseUrl);
+      const fullThumbnailUrl = normalizeMediaBaseUrl(
+        video.posterUrl || video.thumbnailUrl || video.fileUrl || '',
+        baseUrl
+      );
 
       const { qualities, qualityUrls } = buildQualityOptions(
         video.id,
@@ -5370,10 +5568,12 @@ class Database {
       );
       const adaptiveMeta = buildAdaptiveStreamMeta(video, baseUrl);
       const nextMeta = nextEntry ? buildAdaptiveStreamMeta(nextEntry.media, baseUrl) : null;
-      let nextThumb = nextEntry ? (nextEntry.media.posterUrl || nextEntry.media.thumbnailUrl || nextEntry.media.fileUrl || '') : '';
-      if (nextThumb.startsWith('/') && baseUrl) {
-        nextThumb = `${baseUrl}${nextThumb}`;
-      }
+      const nextThumb = nextEntry
+        ? normalizeMediaBaseUrl(
+            nextEntry.media.posterUrl || nextEntry.media.thumbnailUrl || nextEntry.media.fileUrl || '',
+            baseUrl
+          )
+        : '';
 
       return {
         id: video.id,
@@ -5945,15 +6145,30 @@ class Database {
   private getTargetedUsersForChallenge(challenge: CreatorChallenge): User[] {
     if (challenge.targetMode === 'single' && challenge.targetUserId) {
       const found = this.findUserByIdentifier(challenge.targetUserId);
-      if (found) return [found];
+      if (
+        found &&
+        found.role !== 'admin' &&
+        !(challenge.createdBy && this.isSelfTarget({ id: challenge.createdBy }, found))
+      ) {
+        return [found];
+      }
       return [];
     }
-    // Only users with Monetization ENABLED receive All-Users Creator Challenges & Bonuses
-    return this.data.users.filter(u => u.role !== 'admin' && this.isUserMonetized(u));
+    // Only non-admin users with Monetization ENABLED receive All-Users Creator Challenges & Bonuses
+    return this.data.users.filter(
+      u =>
+        u.role !== 'admin' &&
+        this.isUserMonetized(u) &&
+        !(challenge.createdBy && this.isSelfTarget({ id: challenge.createdBy }, u))
+    );
   }
 
   private isChallengeTargetingUser(challenge: CreatorChallenge, userId: string): boolean {
     const user = this.findUserByIdentifier(userId);
+    if (user?.role === 'admin') return false;
+    if (challenge.createdBy && this.isSelfTarget({ id: challenge.createdBy }, user || userId)) {
+      return false;
+    }
     if (challenge.targetMode === 'all') {
       return Boolean(user && user.role !== 'admin' && this.isUserMonetized(user));
     }
@@ -6046,9 +6261,19 @@ class Database {
       if (!rawUid) {
         throw new Error('Single user challenge ke liye User ID select karein.');
       }
+      if (adminActorId && this.isSelfTarget({ id: adminActorId }, rawUid)) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
+      }
       const targetUser = this.findUserByIdentifier(rawUid);
       if (!targetUser) {
         throw new Error(`User ID "${rawUid}" database mein nahi mila.`);
+      }
+      if (targetUser.role === 'admin' || (adminActorId && this.isSelfTarget({ id: adminActorId }, targetUser))) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
       }
       targetUserId = targetUser.id;
       targetUserName = targetUser.name;
@@ -6140,14 +6365,34 @@ class Database {
       targetUserName = undefined;
     } else if (input?.targetUserId !== undefined || input?.userId !== undefined) {
       const rawUid = String(input?.targetUserId ?? input?.userId ?? '').trim();
+      if (adminActorId && this.isSelfTarget({ id: adminActorId }, rawUid)) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
+      }
       const targetUser = this.findUserByIdentifier(rawUid);
       if (!targetUser) {
         throw new Error(`User ID "${rawUid}" database mein nahi mila.`);
+      }
+      if (targetUser.role === 'admin' || (adminActorId && this.isSelfTarget({ id: adminActorId }, targetUser))) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
       }
       targetUserId = targetUser.id;
       targetUserName = targetUser.name;
     } else if (!targetUserId) {
       throw new Error('Single user challenge ke liye User ID select karein.');
+    } else {
+      const existingTarget = this.findUserByIdentifier(targetUserId);
+      if (
+        (existingTarget && existingTarget.role === 'admin') ||
+        (adminActorId && this.isSelfTarget({ id: adminActorId }, existingTarget || targetUserId))
+      ) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
+      }
     }
 
     const originalVideosTarget = input?.originalVideosTarget !== undefined
@@ -6260,7 +6505,20 @@ class Database {
   } {
     const user = this.findUserByIdentifier(userId);
     const canonicalUserId = user?.id || this.resolveCanonicalUserId(userId);
+    if (user?.role === 'admin' || (challenge.createdBy && this.isSelfTarget({ id: challenge.createdBy }, user || canonicalUserId))) {
+      return {
+        canonicalUserId,
+        user,
+        originalVideosCount: 0,
+        qualifyingVideosCount: 0,
+        totalValidViews: 0,
+        isEligible: false,
+        videoBreakdown: [],
+      };
+    }
+
     const aliases = this.getUserAliasIds(user, canonicalUserId);
+    if (user?.email) aliases.add(user.email.toLowerCase());
     const startsAtMs = Date.parse(challenge.startsAt);
     const expiresAtMs = Date.parse(challenge.expiresAt);
 
@@ -6276,14 +6534,40 @@ class Database {
     });
 
     const uploadIds = new Set(qualifyingUploads.map(m => m.id));
-    const viewEvents = (this.data.challenge_view_events || []).filter(ev => {
-      if (!uploadIds.has(ev.mediaId) || ev.isOriginal === false) return false;
-      const evMs = Date.parse(ev.viewedAt);
-      return Number.isFinite(evMs) && evMs >= startsAtMs && evMs <= expiresAtMs;
-    });
+    const dedupeWindowMs = 24 * 60 * 60 * 1000;
+    const candidateEvents = (this.data.challenge_view_events || [])
+      .filter(ev => {
+        if (!uploadIds.has(ev.mediaId) || ev.isOriginal === false) return false;
+        const evMs = Date.parse(ev.viewedAt);
+        if (!Number.isFinite(evMs) || evMs < startsAtMs || evMs > expiresAtMs) return false;
+        const rawEvViewer = String(ev.viewerId || '').trim();
+        if (!rawEvViewer || rawEvViewer === 'usr_anonymous' || rawEvViewer === 'anonymous') {
+          return false;
+        }
+        const evViewerUser = this.findUserByIdentifier(rawEvViewer);
+        const evViewerCanonical = evViewerUser?.id || this.resolveCanonicalUserId(rawEvViewer);
+        const evViewerAliases = this.getUserAliasIds(evViewerUser, rawEvViewer);
+        // Reject creator self-views (direct or via aliases/emails)
+        if (aliases.has(evViewerCanonical.toLowerCase()) || Array.from(evViewerAliases).some(a => aliases.has(a))) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Date.parse(a.viewedAt) - Date.parse(b.viewedAt));
 
     const viewCountsByMedia = new Map<string, number>();
-    for (const ev of viewEvents) {
+    const lastAcceptedViewByPair = new Map<string, number>();
+    for (const ev of candidateEvents) {
+      const evMs = Date.parse(ev.viewedAt);
+      const rawEvViewer = String(ev.viewerId || '').trim();
+      const evViewerUser = this.findUserByIdentifier(rawEvViewer);
+      const evViewerCanonical = (evViewerUser?.id || this.resolveCanonicalUserId(rawEvViewer)).toLowerCase();
+      const pairKey = `${ev.mediaId}::${evViewerCanonical}`;
+      const prevMs = lastAcceptedViewByPair.get(pairKey);
+      if (prevMs !== undefined && evMs - prevMs < dedupeWindowMs) {
+        continue;
+      }
+      lastAcceptedViewByPair.set(pairKey, evMs);
       viewCountsByMedia.set(ev.mediaId, (viewCountsByMedia.get(ev.mediaId) || 0) + 1);
     }
 
@@ -6328,7 +6612,12 @@ class Database {
       this.data.wallet_transactions = [];
     }
     const user = this.findUserByIdentifier(userId);
-    if (!user || !this.isUserMonetized(user)) {
+    if (
+      !user ||
+      user.role === 'admin' ||
+      (challenge.createdBy && this.isSelfTarget({ id: challenge.createdBy }, user)) ||
+      !this.isUserMonetized(user)
+    ) {
       return { credited: false };
     }
     const canonicalUserId = user.id;
