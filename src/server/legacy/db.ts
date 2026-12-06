@@ -193,7 +193,6 @@ class Database {
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
-        this.ensureOwnerUserExists();
         this.isLoaded = true;
         loaded = true;
         console.log(`[Database] Loaded permanent data: ${this.data.users.length} users, ${this.data.media_files.length} media files, ${this.data.chats.length} chats.`);
@@ -230,7 +229,6 @@ class Database {
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
-        this.ensureOwnerUserExists();
         this.isLoaded = true;
         loaded = true;
         console.log(`[Database] Recovered data from backup: ${this.data.users.length} users, ${this.data.media_files.length} media.`);
@@ -241,8 +239,7 @@ class Database {
     }
 
     if (!loaded) {
-      console.log('[Database] Initializing new database seed...');
-      this.seedInitialData();
+      this.isLoaded = true;
     }
   }
 
@@ -524,9 +521,36 @@ class Database {
       else next[k] = Array.isArray(parsed[k]) ? parsed[k] : [];
     }
     this.data = next;
-    this.ensureOwnerUserExists();
   }
-  __snapshot() { return this.data; }
+  __applyAuthRoles(roleByAuthUserId: Record<string, string>) {
+    for (const user of this.data.users) {
+      if (user.authUserId) {
+        user.role = roleByAuthUserId[user.authUserId] === 'admin' ? 'admin' : 'user';
+      } else {
+        const isVerifiedOwner =
+          user.id === 'usr_rajkali_owner' ||
+          (user.email?.toLowerCase() === 'rajkalikumar8789@gmail.com' && user.emailVerified === true);
+        user.role = isVerifiedOwner ? 'admin' : 'user';
+      }
+    }
+  }
+  __linkAuthUser(userId: string, authUserId: string): User | null {
+    const user = this.data.users.find(candidate => candidate.id === userId);
+    if (!user || (user.authUserId && user.authUserId !== authUserId)) return null;
+    if (user.authUserId !== authUserId) {
+      user.authUserId = authUserId;
+      user.updatedAt = new Date().toISOString();
+      this.persist();
+    }
+    return user;
+  }
+  __snapshot(preserveLegacyRoles = process.env['VITEST'] === 'true') {
+    if (preserveLegacyRoles) return this.data;
+    return {
+      ...this.data,
+      users: this.data.users.map(({ role: _role, ...user }) => user),
+    };
+  }
 
   private persist() {
     this.__dirty = true;

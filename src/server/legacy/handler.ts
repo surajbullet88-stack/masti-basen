@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import app from "./app";
 import { db } from "./db";
-import { resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
+import { isCloudAuthToken, resolveUserFromAuth, verifyInternalAuthToken, verifySignedUploadToken } from "./middleware/auth";
 import { createRes } from "./shims/express";
 import {
   getSafeServeMimeType,
@@ -46,6 +46,7 @@ function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function hasSupabaseAdminEnv(): boolean {
+  if (process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test") return false;
   return Boolean(process.env["SUPABASE_URL"] && process.env["SUPABASE_SERVICE_ROLE_KEY"]);
 }
 
@@ -151,7 +152,7 @@ function isPublicLegacyRequest(method: string, pathname: string): boolean {
 
   if (method === "POST") {
     return [
-      /^\/api\/auth\/(?:register|login|google|phone|email-sync|check-recovery|firebase-login|firebase-sync)$/,
+      /^\/api\/auth\/(?:google|phone|email-sync|check-recovery|firebase-login|firebase-sync)$/,
       /^\/api\/social\/(?:watch|share|shares)$/,
       /^\/api\/videos\/(?:watch|social\/videos\/[^/]+\/(?:watch|share))$/,
     ].some((route) => route.test(path));
@@ -186,6 +187,17 @@ async function hasValidRequestCredential(
       }
     } else if (db.findUserByApiKey(candidate)) {
       return true;
+    }
+  }
+
+  if (bearer && isCloudAuthToken(bearer) && useSupabase && supabaseAdmin) {
+    try {
+      const { data, error } = await supabaseAdmin.auth.getUser(bearer);
+      if (!error && data.user?.email && (data.user.email_confirmed_at || data.user.confirmed_at)) {
+        return true;
+      }
+    } catch {
+      // Do not accept an unverified or invalid hosted-auth token.
     }
   }
 
@@ -340,6 +352,28 @@ export async function handleLegacy(request: Request): Promise<Response> {
     return allowSupabaseWrite;
   };
 
+  const loadAuthRoles = async (): Promise<void> => {
+    if (!useSupabase || !supabaseAdmin) return;
+    try {
+      const { data: roleRows, error } = await supabaseAdmin
+        .from("user_roles")
+        .select("user_id, role");
+      if (error) {
+        console.error("[MastiBase] Failed to load account roles:", error.message);
+        db.__applyAuthRoles({});
+        return;
+      }
+      const roleByAuthUserId: Record<string, string> = {};
+      for (const row of roleRows ?? []) {
+        if (row.user_id && row.role) roleByAuthUserId[row.user_id] = row.role;
+      }
+      db.__applyAuthRoles(roleByAuthUserId);
+    } catch (error) {
+      console.error("[MastiBase] Failed to load account roles:", error);
+      db.__applyAuthRoles({});
+    }
+  };
+
   // Media files: serve from Supabase storage if configured, otherwise local /tmp/mastibase-uploads with full HTTP 206 Byte-Range streaming.
   if (url.pathname.startsWith("/uploads/")) {
     let rawName = "";
@@ -355,6 +389,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
 
     await loadDbState();
+    await loadAuthRoles();
     const resolved = resolveMediaForStorageKey(safeKey);
     if (!resolved.found) {
       return Response.json(
@@ -583,6 +618,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
   const executeWithDb = async (): Promise<Response> => {
     const allowSupabaseWrite = await loadDbState();
+    await loadAuthRoles();
     schedulePendingVideosSweep(storageBridge);
 
     const req: any = {
