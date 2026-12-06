@@ -18,6 +18,16 @@ import {
 } from './services/recommendation';
 import { validateSafeAssetUrl, validateRemoteMediaUrl } from './services/urlSafety';
 import { resolveContainedPath, sanitizeFolderName } from './services/uploadSafety';
+import { normalizeStorageKey } from './services/videoQuality';
+
+function getNodeFs(): typeof import('node:fs') | null {
+  try {
+    const getter = (process as any)?.getBuiltinModule;
+    return typeof getter === 'function' ? getter('node:fs') : null;
+  } catch {
+    return null;
+  }
+}
 
 function generateRandomApiKey(): string {
   try {
@@ -33,8 +43,8 @@ function generateRandomApiKey(): string {
   }
 }
 
-const DATA_DIR = path.resolve('/', 'data');
-const UPLOADS_DIR = path.resolve('/', 'uploads');
+const DATA_DIR = path.resolve('/tmp', 'mastibase-data');
+const UPLOADS_DIR = path.resolve('/tmp', 'mastibase-uploads');
 const DB_FILE = path.join(DATA_DIR, 'mastibash_db.json');
 
 // Ensure directories exist
@@ -142,6 +152,7 @@ class Database {
   private callSignals: Array<{ id: string; senderId: string; receiverId: string; type: string; payload: any; createdAt: string }> = [];
   private activeCallsList: Array<{ callId: string; callerId: string; receiverId: string; status: 'ringing' | 'connected' | 'ended'; callType: 'audio' | 'video'; createdAt: string }> = [];
   private viewEarningClaims: Map<string, number> = new Map();
+  private pendingDeletedUploadKeys: Set<string> = new Set();
   private isLoaded = false;
 
   constructor() {
@@ -1789,6 +1800,7 @@ class Database {
       thumbnailUrl: safeThumb,
       audioUrl: safeAudio,
       music: safeMusic,
+      tokenVersion: Math.max(1, Math.floor(Number((media as any).tokenVersion) || 1)),
       userId: ownerUser?.id || canonicalOwnerId || media.userId,
       userEmail: media.userEmail || ownerUser?.email,
       userName: media.userName || ownerUser?.name,
@@ -1824,7 +1836,14 @@ class Database {
     const safeUpdates: Record<string, any> = {};
     for (const key of Object.keys(updates || {})) {
       if (!Object.hasOwn(updates as object, key)) continue;
-      if (key === 'id' || key === 'createdAt' || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      if (
+        key === 'id' ||
+        key === 'createdAt' ||
+        key === 'tokenVersion' ||
+        key === '__proto__' ||
+        key === 'constructor' ||
+        key === 'prototype'
+      ) {
         continue;
       }
       safeUpdates[key] = (updates as any)[key];
@@ -1854,9 +1873,21 @@ class Database {
       safeUpdates.music = { ...safeUpdates.music, url: checked.url };
     }
 
+    const shouldBumpTokenVersion =
+      (safeUpdates.visibility !== undefined && safeUpdates.visibility !== current.visibility) ||
+      (safeUpdates.storedName !== undefined && safeUpdates.storedName !== current.storedName) ||
+      (safeUpdates.fileUrl !== undefined && safeUpdates.fileUrl !== current.fileUrl) ||
+      (safeUpdates.videoUrl !== undefined && safeUpdates.videoUrl !== current.videoUrl) ||
+      safeUpdates.qualityFiles !== undefined ||
+      safeUpdates.hlsFiles !== undefined;
+
+    const currentVersion = Math.max(1, Math.floor(Number((current as any).tokenVersion) || 1));
+    const nextTokenVersion = shouldBumpTokenVersion ? currentVersion + 1 : currentVersion;
+
     this.data.media_files[index] = {
       ...current,
       ...safeUpdates,
+      tokenVersion: nextTokenVersion,
       id: current.id,
       createdAt: current.createdAt,
       updatedAt: new Date().toISOString()
@@ -1865,31 +1896,94 @@ class Database {
     return this.data.media_files[index];
   }
 
+  revokeMediaLinks(id: string): MediaFile | undefined {
+    const index = this.data.media_files.findIndex(m => m.id === id);
+    if (index === -1) return undefined;
+    const current = this.data.media_files[index];
+    const currentVersion = Math.max(1, Math.floor(Number((current as any).tokenVersion) || 1));
+    this.data.media_files[index] = {
+      ...current,
+      tokenVersion: currentVersion + 1,
+      updatedAt: new Date().toISOString()
+    };
+    this.persist();
+    return this.data.media_files[index];
+  }
+
+  collectMediaStorageKeys(media: MediaFile): string[] {
+    const keys = new Set<string>();
+    const addKey = (raw?: string) => {
+      if (!raw || typeof raw !== 'string') return;
+      const safe = normalizeStorageKey(raw);
+      if (safe) keys.add(safe);
+    };
+    const addFromUrl = (raw?: string) => {
+      if (!raw || typeof raw !== 'string') return;
+      const idx = raw.indexOf('/uploads/');
+      if (idx === -1) return;
+      const tail = (raw.slice(idx + '/uploads/'.length).split('?')[0] ?? '').split('#')[0] ?? '';
+      try {
+        addKey(decodeURIComponent(tail));
+      } catch {
+        addKey(tail);
+      }
+    };
+
+    if (media.storedName && !String(media.storedName).startsWith('external_')) {
+      addKey(media.storedName);
+    }
+    addFromUrl(media.fileUrl);
+    addFromUrl(media.videoUrl);
+    addFromUrl(media.posterUrl);
+    addFromUrl(media.thumbnailUrl);
+    addFromUrl(media.music?.url);
+
+    if (media.qualityFiles && typeof media.qualityFiles === 'object') {
+      for (const qKey of Object.values(media.qualityFiles)) {
+        addKey(qKey);
+      }
+    }
+    if (media.hlsFiles && typeof media.hlsFiles === 'object') {
+      for (const entry of Object.values(media.hlsFiles)) {
+        if (!entry) continue;
+        addKey(entry.playlist);
+        addKey(entry.initSegment);
+        if (Array.isArray(entry.segments)) {
+          for (const seg of entry.segments) addKey(seg);
+        }
+      }
+    }
+    return Array.from(keys);
+  }
+
+  consumeDeletedUploadKeys(): string[] {
+    const out = Array.from(this.pendingDeletedUploadKeys);
+    this.pendingDeletedUploadKeys.clear();
+    return out;
+  }
+
   deleteMediaFile(id: string): boolean {
     const media = this.getMediaById(id);
     if (!media) return false;
 
-    const unlinkContained = (relativeKey: string) => {
-      const localPath = resolveContainedPath(UPLOADS_DIR, relativeKey);
-      if (localPath && fs.existsSync(localPath)) {
+    const nodeFs = getNodeFs();
+    const keys = this.collectMediaStorageKeys(media);
+    for (const key of keys) {
+      this.pendingDeletedUploadKeys.add(key);
+      const localPath = resolveContainedPath(UPLOADS_DIR, key);
+      if (localPath && nodeFs && nodeFs.existsSync(localPath)) {
         try {
-          fs.unlinkSync(localPath);
+          nodeFs.unlinkSync(localPath);
         } catch (err) {
           console.warn('Could not delete local file:', err);
         }
       }
-    };
-
-    if (media.storedName && !media.fileUrl.startsWith('http://') && !media.fileUrl.startsWith('https://')) {
-      unlinkContained(media.storedName);
-    } else if (media.fileUrl.includes('/uploads/')) {
-      const parts = media.fileUrl.split('/uploads/');
-      if (parts[1]) {
-        unlinkContained(parts[1].split('?')[0]);
-      }
     }
 
     this.data.media_files = this.data.media_files.filter(m => m.id !== id);
+    this.data.likes = this.data.likes.filter(l => l.mediaId !== id);
+    this.data.saves = this.data.saves.filter(s => s.mediaId !== id);
+    this.data.comments = this.data.comments.filter(c => c.mediaId !== id);
     this.persist();
     return true;
   }
@@ -4687,6 +4781,58 @@ class Database {
     };
   }
 
+  getPublicCreatorSummary(identifier: string) {
+    const user = this.findUserByIdentifier(identifier);
+    if (!user) return null;
+
+    const targetUserId = user.id;
+    const aliasSet = this.getUserAliasIds(user, targetUserId);
+    if (user.email) aliasSet.add(user.email.toLowerCase());
+
+    const publicMedia = this.data.media_files.filter(
+      m =>
+        m.visibility !== 'private' &&
+        (aliasSet.has(String(m.userId || '').toLowerCase()) ||
+          (user.email && m.userEmail?.toLowerCase() === user.email.toLowerCase()))
+    );
+    const followCounts = this.computeUserFollowCounts(user, targetUserId);
+    const mediaIdSet = new Set(publicMedia.map(m => m.id));
+    const totalLikesReceived = this.data.likes.filter(l => mediaIdSet.has(l.mediaId)).length;
+    const totalCommentsReceived = this.data.comments.filter(c => mediaIdSet.has(c.mediaId)).length;
+    const totalSharesReceived = this.data.shares.filter(s => mediaIdSet.has(s.mediaId)).length;
+    const totalSavesReceived = this.data.saves.filter(s => mediaIdSet.has(s.mediaId)).length;
+    const totalViewsReceived = publicMedia.reduce((acc, m) => acc + (m.viewsCount || 0), 0);
+    const username = user.username || `creator_${targetUserId.slice(-6)}`;
+
+    const sanitizedMedia = publicMedia.map((m) => {
+      const { userEmail: _e, storedName: _s, ...rest } = m as any;
+      return rest;
+    });
+
+    return {
+      user: {
+        id: targetUserId,
+        username,
+        name: user.name || 'Masti Creator',
+        avatarUrl: (user as any).avatarUrl || '',
+        bio: (user as any).bio || '',
+        socialLinks: (user as any).socialLinks || {},
+        followersCount: followCounts.followersCount,
+        followingCount: followCounts.followingCount,
+        postsCount: publicMedia.length,
+        mediaCount: publicMedia.length,
+        totalUploads: publicMedia.length,
+        totalLikesReceived,
+        totalCommentsReceived,
+        totalSharesReceived,
+        totalSavesReceived,
+        totalViewsReceived,
+        isVerified: Boolean(user.isVerified),
+      },
+      uploadedMedia: sanitizedMedia,
+    };
+  }
+
   getPublicCreators(): Array<{
     id: string;
     name: string;
@@ -5317,7 +5463,6 @@ class Database {
         duetEnabled: video.duetEnabled !== false,
         profile: {
           id: meta.creator?.id || video.userId,
-          firebaseUid: meta.creator?.firebaseUid,
           name: meta.creatorName,
           username: meta.creatorUsername,
           avatarUrl: meta.creatorAvatar,
@@ -5464,7 +5609,6 @@ class Database {
       'forceUpdate',
       'updateUrl',
       'theme',
-      'updatedAt',
     ]);
 
     const ALLOWED_THEME_KEYS = new Set([
@@ -5476,6 +5620,14 @@ class Database {
       'iconStyle',
       'isDarkMode',
       'cameraEngine',
+    ]);
+
+    const ALLOWED_CUSTOM_UNIT_KEYS = new Set([
+      'id',
+      'name',
+      'adType',
+      'unitId',
+      'enabled',
     ]);
 
     const validationError = (msg: string) => {
@@ -5521,7 +5673,11 @@ class Database {
 
     const validateBoundedNumber = (key: string, min: number, max: number, integer = false): number | undefined => {
       if (incoming[key] === undefined) return undefined;
-      const num = Number(incoming[key]);
+      const raw = incoming[key];
+      if (typeof raw !== 'number' && (typeof raw !== 'string' || raw.trim() === '')) {
+        throw validationError(`${key} must be a number between ${min} and ${max}.`);
+      }
+      const num = Number(raw);
       if (!Number.isFinite(num) || num < min || num > max) {
         throw validationError(`${key} must be a number between ${min} and ${max}.`);
       }
@@ -5545,8 +5701,8 @@ class Database {
       const trimmedUpdateUrl = incoming.updateUrl.trim();
       if (trimmedUpdateUrl.length > 0) {
         const checkedUrl = validateRemoteMediaUrl(trimmedUpdateUrl);
-        if (!checkedUrl.ok) {
-          throw validationError(`updateUrl is invalid: ${checkedUrl.error}`);
+        if (!checkedUrl.ok || !checkedUrl.url.startsWith('https://')) {
+          throw validationError('updateUrl must be a valid public HTTPS URL.');
         }
         validatedUpdateUrl = checkedUrl.url;
       } else {
@@ -5557,6 +5713,9 @@ class Database {
     const freqInput = incoming.adFrequency ?? incoming.reelsAdFrequency;
     let adFrequency = current.adFrequency || 4;
     if (freqInput !== undefined) {
+      if (typeof freqInput !== 'number' && (typeof freqInput !== 'string' || freqInput.trim() === '')) {
+        throw validationError('adFrequency must be a number between 1 and 100.');
+      }
       const parsedFreq = Number(freqInput);
       if (!Number.isFinite(parsedFreq) || parsedFreq < 1 || parsedFreq > 100) {
         throw validationError('adFrequency must be a number between 1 and 100.');
@@ -5578,12 +5737,27 @@ class Database {
         if (!u || typeof u !== 'object' || Array.isArray(u)) {
           throw validationError(`customAdUnits[${idx}] must be an object.`);
         }
+        for (const ck of Object.keys(u)) {
+          if (!Object.hasOwn(u, ck)) continue;
+          if (!ALLOWED_CUSTOM_UNIT_KEYS.has(ck)) {
+            throw validationError(`Unsupported customAdUnits[${idx}] field: "${ck}".`);
+          }
+        }
         if (typeof u.unitId !== 'string' || !unitIdPattern.test(u.unitId.trim())) {
           throw validationError(`customAdUnits[${idx}].unitId must be a valid AdMob ad unit ID.`);
         }
         const adType = typeof u.adType === 'string' && allowedTypes.has(u.adType) ? u.adType : null;
         if (!adType) {
           throw validationError(`customAdUnits[${idx}].adType is invalid.`);
+        }
+        if (u.id !== undefined && (typeof u.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(u.id.trim()))) {
+          throw validationError(`customAdUnits[${idx}].id must be an alphanumeric identifier.`);
+        }
+        if (u.name !== undefined && (typeof u.name !== 'string' || !u.name.trim() || u.name.trim().length > 80 || /[<>]/.test(u.name))) {
+          throw validationError(`customAdUnits[${idx}].name must be plain text under 80 characters.`);
+        }
+        if (u.enabled !== undefined && typeof u.enabled !== 'boolean') {
+          throw validationError(`customAdUnits[${idx}].enabled must be a boolean.`);
         }
         return {
           id: typeof u.id === 'string' && u.id.trim() ? u.id.trim().slice(0, 64) : `unit_${Date.now()}_${idx}`,
@@ -5629,6 +5803,9 @@ class Database {
         throw validationError('theme.isDarkMode must be a boolean.');
       }
       if (t.borderRadius !== undefined) {
+        if (typeof t.borderRadius !== 'number') {
+          throw validationError('theme.borderRadius must be a number between 0 and 64.');
+        }
         const br = Number(t.borderRadius);
         if (!Number.isFinite(br) || br < 0 || br > 64) {
           throw validationError('theme.borderRadius must be between 0 and 64.');

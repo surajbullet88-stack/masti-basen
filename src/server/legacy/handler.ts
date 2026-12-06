@@ -12,6 +12,7 @@ import {
   MAX_UPLOAD_FILE_BYTES,
   normalizeUploadedMime,
   resolveContainedPath,
+  validateUploadedFileBytes,
 } from "./services/uploadSafety";
 import { normalizeStorageKey, parseByteRange } from "./services/videoQuality";
 import {
@@ -57,7 +58,13 @@ function persistLocalStateFile() {
   }
 }
 
-function isMediaPrivateForKey(safeKey: string): { isPrivate: boolean; ownerId?: string } {
+function resolveMediaForStorageKey(safeKey: string): {
+  found: boolean;
+  isPrivate: boolean;
+  ownerId?: string;
+  mediaId: string;
+  tokenVersion: number;
+} {
   const encodedKey = safeKey.split("/").map(encodeURIComponent).join("/");
   const suffixPlain = `/uploads/${safeKey}`;
   const suffixEncoded = `/uploads/${encodedKey}`;
@@ -74,7 +81,8 @@ function isMediaPrivateForKey(safeKey: string): { isPrivate: boolean; ownerId?: 
       matchesUrl(media.fileUrl) ||
       matchesUrl(media.videoUrl) ||
       matchesUrl(media.posterUrl) ||
-      matchesUrl(media.thumbnailUrl);
+      matchesUrl(media.thumbnailUrl) ||
+      matchesUrl(media.music?.url);
 
     if (!referencesKey && media.qualityFiles) {
       referencesKey = Object.values(media.qualityFiles).some((v) => v === safeKey);
@@ -94,12 +102,30 @@ function isMediaPrivateForKey(safeKey: string): { isPrivate: boolean; ownerId?: 
       }
     }
 
-    if (referencesKey && media.visibility === "private") {
-      return { isPrivate: true, ownerId: media.userId };
+    if (referencesKey) {
+      return {
+        found: true,
+        isPrivate: media.visibility === "private",
+        ownerId: media.userId,
+        mediaId: media.id,
+        tokenVersion: Math.max(1, Math.floor(Number((media as any).tokenVersion) || 1)),
+      };
     }
   }
 
-  return { isPrivate: false };
+  for (const user of db.getUsers()) {
+    if (matchesUrl((user as any).avatarUrl)) {
+      return {
+        found: true,
+        isPrivate: false,
+        ownerId: user.id,
+        mediaId: "",
+        tokenVersion: 1,
+      };
+    }
+  }
+
+  return { found: false, isPrivate: true, mediaId: "", tokenVersion: 1 };
 }
 
 export async function handleLegacy(request: Request): Promise<Response> {
@@ -166,10 +192,18 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
 
     await loadDbState();
-    const { isPrivate, ownerId } = isMediaPrivateForKey(safeKey);
+    const resolved = resolveMediaForStorageKey(safeKey);
+    if (!resolved.found) {
+      return Response.json(
+        { success: false, error: "Media file not found or has been deleted" },
+        { status: 404, headers: { ...CORS, ...UPLOAD_SECURITY_HEADERS, "Cache-Control": "private, no-store" } }
+      );
+    }
+
+    const { isPrivate, ownerId, mediaId, tokenVersion } = resolved;
     if (isPrivate) {
       const signedToken = url.searchParams.get("st");
-      let authorized = verifySignedUploadToken(safeKey, signedToken);
+      let authorized = verifySignedUploadToken(safeKey, signedToken, tokenVersion, mediaId);
 
       if (!authorized) {
         const apiKey = request.headers.get("x-api-key") || url.searchParams.get("apiKey") || url.searchParams.get("api_key");
@@ -195,8 +229,17 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
     if (useSupabase && bucket) {
       const { data, error } = await bucket.createSignedUrl(safeKey, isPrivate ? 60 * 15 : 60 * 60 * 24 * 7);
-      if (error || !data) {
+      if (error || !data?.signedUrl) {
         return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
+      }
+      try {
+        const signedOrigin = new URL(data.signedUrl).origin;
+        const expectedOrigin = new URL(process.env["SUPABASE_URL"] || "").origin;
+        if (!data.signedUrl.startsWith("https://") || signedOrigin !== expectedOrigin) {
+          return Response.json({ success: false, error: "Unsafe storage redirect blocked" }, { status: 403, headers: CORS });
+        }
+      } catch {
+        return Response.json({ success: false, error: "Invalid storage redirect URL" }, { status: 403, headers: CORS });
       }
       return new Response(null, {
         status: 302,
@@ -279,6 +322,13 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const saveUploadBuffer = async (name: string, value: Uint8Array | Buffer | string, type: string): Promise<void> => {
     const key = normalizeStorageKey(name);
     if (!key || !isSupportedServeKey(key)) throw new Error("Invalid or unsupported media storage key");
+    const byteLength =
+      typeof value === "string"
+        ? Buffer.byteLength(value, "utf-8")
+        : value.byteLength;
+    if (byteLength > MAX_UPLOAD_FILE_BYTES) {
+      throw new Error("Uploaded media payload exceeds size limit");
+    }
     if (useSupabase && bucket) {
       const body = typeof value === "string" ? value : new Blob([new Uint8Array(value)], { type });
       const { error } = await bucket.upload(key, body, { contentType: type, upsert: true });
@@ -350,8 +400,8 @@ export async function handleLegacy(request: Request): Promise<Response> {
 
   const headers: Record<string, string> = {};
   request.headers.forEach((v, k) => (headers[k.toLowerCase()] = v));
-  headers["host"] = headers["x-forwarded-host"] || url.host;
-  if (!headers["x-forwarded-proto"]) headers["x-forwarded-proto"] = url.protocol.replace(":", "");
+  headers["host"] = url.host;
+  headers["x-forwarded-proto"] = url.protocol.replace(":", "");
 
   const query: Record<string, any> = {};
   url.searchParams.forEach((v, k) => {
@@ -409,16 +459,27 @@ export async function handleLegacy(request: Request): Promise<Response> {
         if (typeof file?.size === "number" && file.size > MAX_UPLOAD_FILE_BYTES) {
           throw new Error("Uploaded file exceeds size limit");
         }
+        const ab = await file.arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        if (bytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
+          throw new Error("Uploaded file exceeds size limit");
+        }
+        const sigCheck = validateUploadedFileBytes(key, bytes);
+        if (!sigCheck.ok) {
+          throw new Error(sigCheck.error);
+        }
         if (useSupabase && bucket) {
-          const { error } = await bucket.upload(key, file, { contentType: normalizedMime, upsert: true });
+          const { error } = await bucket.upload(key, new Blob([bytes], { type: normalizedMime }), {
+            contentType: normalizedMime,
+            upsert: true,
+          });
           if (error) throw new Error(`Upload failed: ${error.message}`);
           return;
         }
         const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, key);
         if (!localPath) throw new Error("Upload path escaped storage root");
         fs.mkdirSync(path.dirname(localPath), { recursive: true });
-        const ab = await file.arrayBuffer();
-        fs.writeFileSync(localPath, Buffer.from(ab));
+        fs.writeFileSync(localPath, Buffer.from(bytes));
       },
       _saveUploadBuffer: saveUploadBuffer,
       _readUploadBuffer: readUploadBuffer,
@@ -446,6 +507,22 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
 
     if (db.__dirty) {
+      const deletedKeys = db.consumeDeletedUploadKeys();
+      if (deletedKeys.length > 0) {
+        if (useSupabase && bucket) {
+          try {
+            await bucket.remove(deletedKeys);
+          } catch (err) {
+            console.warn("[MastiBase] Failed to remove deleted upload keys from cloud storage:", err);
+          }
+        }
+        for (const k of deletedKeys) {
+          const p = resolveContainedPath(LOCAL_UPLOADS_DIR, k);
+          if (p && fs.existsSync(p)) {
+            try { fs.unlinkSync(p); } catch {}
+          }
+        }
+      }
       if (useSupabase && supabaseAdmin) {
         if (allowSupabaseWrite) {
           const { error } = await supabaseAdmin

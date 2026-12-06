@@ -12,7 +12,7 @@ import searchRouter from './routes/search';
 import hlsRouter from './routes/hls';
 import challengesRouter from './routes/challenges';
 import { db } from './db';
-import { authenticate, requireAdmin } from './middleware/auth';
+import { authenticate, getTrustedBaseUrl, requireAdmin } from './middleware/auth';
 
 
 
@@ -21,9 +21,7 @@ const PORT = 3000;
 
 // Helper to build API Root Discovery Payload
 const getApiRootDiscovery = (req: express.Request) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'masti-basen.lovable.app';
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const baseUrl = `${proto}://${host}`;
+  const baseUrl = getTrustedBaseUrl(req);
   const admob = db.getAdMobConfig();
   const stats = db.getStats();
 
@@ -182,7 +180,7 @@ const ALLOWED_UPDATE_FILES = new Set<string>(
 );
 
 // One-click ZIP (or allowlisted single-file) download endpoint for all updated files
-app.get(['/api/v1/download-updates', '/api/download-updates'], async (req, res) => {
+app.get(['/api/v1/download-updates', '/api/download-updates'], authenticate, requireAdmin, async (req, res) => {
   try {
     const nodeFs = await import('node:fs');
     const requestedFile = typeof req.query?.file === 'string' ? req.query.file.trim() : '';
@@ -218,10 +216,8 @@ app.get(['/api/v1/download-updates', '/api/download-updates'], async (req, res) 
 });
 
 // JSON list of all updated files with per-file download links
-app.get(['/api/v1/updated-files', '/api/updated-files'], (req, res) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const baseUrl = host ? `${proto}://${host}` : '';
+app.get(['/api/v1/updated-files', '/api/updated-files'], authenticate, requireAdmin, (req, res) => {
+  const baseUrl = getTrustedBaseUrl(req);
   const files = Array.from(ALLOWED_UPDATE_FILES).map((filePath) => ({
     path: filePath,
     downloadUrl: `${baseUrl}/api/download-updates?file=${encodeURIComponent(filePath)}`,
