@@ -103,6 +103,7 @@ export interface MediaFile {
   width?: number;
   height?: number;
   visibility?: 'public' | 'private' | 'unlisted';
+  tokenVersion?: number;
   commentsEnabled?: boolean;
   duetEnabled?: boolean;
   tags: string[];
