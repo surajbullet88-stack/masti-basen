@@ -117,7 +117,12 @@ router.post('/self-identity', authenticate, (req: AuthenticatedRequest, res: Res
 router.post('/users/:id/verification', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    if (db.isSelfTarget(req.user, id) || db.isSelfTarget(req.user, req.body)) {
+    const targetUser = db.findUserByIdentifier(id);
+    if (
+      db.isSelfTarget(req.user, id) ||
+      db.isSelfTarget(req.user, req.body) ||
+      (targetUser && (db.isSelfTarget(req.user, targetUser) || targetUser.role === 'admin'))
+    ) {
       return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
     const { isVerified } = req.body;
@@ -197,7 +202,12 @@ router.post('/users/:id/identity', authenticate, requireAdmin, (req: Authenticat
 router.post('/users/:id/monetization', authenticate, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    if (db.isSelfTarget(req.user, id) || db.isSelfTarget(req.user, req.body)) {
+    const targetUser = db.findUserByIdentifier(id);
+    if (
+      db.isSelfTarget(req.user, id) ||
+      db.isSelfTarget(req.user, req.body) ||
+      (targetUser && (db.isSelfTarget(req.user, targetUser) || targetUser.role === 'admin'))
+    ) {
       return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
     const updated = db.updateUserMonetization(id, req.body, req.user);
@@ -422,7 +432,8 @@ router.post('/payouts/:id/status', authenticate, requireAdmin, (req: Authenticat
     if (!existingPayout) {
       return res.status(404).json({ success: false, error: 'Payout request not found.' });
     }
-    if (db.isPayoutOwnedByUser(existingPayout, req.user)) {
+    const payoutOwner = db.findUserByIdentifier(existingPayout.userId) || (existingPayout.userEmail ? db.findUserByEmail(existingPayout.userEmail) : undefined);
+    if (db.isPayoutOwnedByUser(existingPayout, req.user) || payoutOwner?.role === 'admin') {
       return res.status(403).json({ success: false, error: SELF_TARGET_ADMIN_ERROR });
     }
 
@@ -460,13 +471,13 @@ router.delete('/payouts/:id', authenticate, requireAdmin, (req: AuthenticatedReq
     if (!id || typeof id !== 'string') {
       return res.status(400).json({ success: false, error: 'Valid payout ID is required' });
     }
-    db.deletePayout(id, req.user);
+    db.deletePayout(id);
     return res.json({
       success: true,
       message: 'Withdrawal request deleted successfully'
     });
   } catch (err: any) {
-    const status = Number(err?.statusCode) || (err?.message?.toLowerCase().includes('not found') ? 404 : 500);
+    const status = err?.message?.toLowerCase().includes('not found') ? 404 : 500;
     return res.status(status).json({ success: false, error: err.message || 'Failed to delete payout request' });
   }
 });
@@ -482,14 +493,14 @@ router.post('/payouts/bulk-delete', authenticate, requireAdmin, (req: Authentica
     if (ids.length === 0) {
       return res.status(400).json({ success: false, error: 'No valid payout IDs provided' });
     }
-    const deletedCount = db.deletePayouts(ids, req.user);
+    const deletedCount = db.deletePayouts(ids);
     return res.json({
       success: true,
       deletedCount,
       message: `${deletedCount} withdrawal request(s) deleted successfully`
     });
   } catch (err: any) {
-    return res.status(Number(err?.statusCode) || 500).json({ success: false, error: err.message || 'Failed to delete payout requests' });
+    return res.status(500).json({ success: false, error: err.message || 'Failed to delete payout requests' });
   }
 });
 
