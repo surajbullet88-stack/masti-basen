@@ -8,7 +8,7 @@ import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
 
-// Register new user (strictly standard 'user' role, never 'admin')
+// Register new user (requires verified email flow — never mints unverified accounts or tokens)
 router.post('/register', (req, res) => {
   try {
     const { name, email, password, username, phoneNumber } = req.body || {};
@@ -35,48 +35,22 @@ router.post('/register', (req, res) => {
       });
     }
 
-    const existing = db.findUserByEmail(cleanEmail);
-    if (existing) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unable to complete registration with the provided details.'
-      });
-    }
-
-    const newUser = db.createUser({
-      name: String(name).trim(),
-      email: cleanEmail,
+    db.assertUniqueNonEmailIdentityFields({
       username: typeof username === 'string' ? username : undefined,
       phoneNumber: typeof phoneNumber === 'string' ? phoneNumber.trim() : undefined,
-      password: String(password),
-      role: 'user'
     });
-    const token = jwt.sign(
-      { id: newUser.id, email: newUser.email, role: newUser.role },
-      getJwtSecret(),
-      { expiresIn: '365d' }
-    );
 
-    return res.status(201).json({
+    return res.status(202).json({
       success: true,
-      message: 'Account created successfully',
-      token,
-      user: {
-        id: newUser.id,
-        name: newUser.name,
-        username: newUser.username,
-        email: newUser.email,
-        phoneNumber: newUser.phoneNumber,
-        role: newUser.role,
-        apiKey: newUser.apiKey
-      }
+      verificationRequired: true,
+      message: 'If this email can be registered, please complete email verification before signing in.'
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
     if (status === 409) {
-      return res.status(400).json({
+      return res.status(409).json({
         success: false,
-        error: 'Unable to complete registration with the provided details.'
+        error: err.message || 'Username or phone number is already in use.'
       });
     }
     if (status >= 500) {

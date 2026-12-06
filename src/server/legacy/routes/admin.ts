@@ -471,13 +471,13 @@ router.delete('/payouts/:id', authenticate, requireAdmin, (req: AuthenticatedReq
     if (!id || typeof id !== 'string') {
       return res.status(400).json({ success: false, error: 'Valid payout ID is required' });
     }
-    db.deletePayout(id);
+    db.deletePayout(id, req.user);
     return res.json({
       success: true,
       message: 'Withdrawal request deleted successfully'
     });
   } catch (err: any) {
-    const status = err?.message?.toLowerCase().includes('not found') ? 404 : 500;
+    const status = Number(err?.statusCode) || (err?.message?.toLowerCase().includes('not found') ? 404 : 500);
     return res.status(status).json({ success: false, error: err.message || 'Failed to delete payout request' });
   }
 });
@@ -493,14 +493,15 @@ router.post('/payouts/bulk-delete', authenticate, requireAdmin, (req: Authentica
     if (ids.length === 0) {
       return res.status(400).json({ success: false, error: 'No valid payout IDs provided' });
     }
-    const deletedCount = db.deletePayouts(ids);
+    const deletedCount = db.deletePayouts(ids, req.user);
     return res.json({
       success: true,
       deletedCount,
       message: `${deletedCount} withdrawal request(s) deleted successfully`
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Failed to delete payout requests' });
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({ success: false, error: err.message || 'Failed to delete payout requests' });
   }
 });
 
