@@ -41,6 +41,7 @@ export interface NotificationSettings {
 export interface User {
   id: string; // Permanent MastiBase User ID (e.g. usr_...)
   firebaseUid?: string; // Mapped Firebase Auth UID
+  authUserId?: string; // Server-controlled mapping to the hosted account ID
   username?: string;
   name: string;
   email: string;
