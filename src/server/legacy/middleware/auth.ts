@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Request, Response, NextFunction } from '../shims/express';
 import jwt from '../shims/jsonwebtoken';
@@ -15,6 +16,17 @@ function bytesToHex(bytes: Uint8Array): string {
     out += bytes[i].toString(16).padStart(2, '0');
   }
   return out;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || a.length === 0) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export function getJwtSecret(): string {
@@ -82,6 +94,52 @@ export function getJwtSecret(): string {
   return generated;
 }
 
+export function createSignedUploadToken(storageKey: string, ttlSeconds = 3600): string {
+  const cleanKey = String(storageKey || '').replace(/^\/+/, '');
+  const boundedTtl = Math.max(60, Math.min(86400, Math.floor(ttlSeconds)));
+  const exp = Math.floor(Date.now() / 1000) + boundedTtl;
+  const encoder = new TextEncoder();
+  const sig = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(`upload:${cleanKey}:${exp}`)));
+  return `${exp}.${sig}`;
+}
+
+export function verifySignedUploadToken(storageKey: string, rawToken: unknown): boolean {
+  if (typeof rawToken !== 'string' || !rawToken.includes('.')) return false;
+  const [expStr, sigHex] = rawToken.trim().split('.', 2);
+  if (!expStr || !sigHex || !/^\d+$/.test(expStr)) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+
+  const cleanKey = String(storageKey || '').replace(/^\/+/, '');
+  const encoder = new TextEncoder();
+  const expected = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(`upload:${cleanKey}:${exp}`)));
+  return timingSafeHexEqual(sigHex.toLowerCase(), expected.toLowerCase());
+}
+
+export function signUploadUrlPath(rawUrlOrPath: string, isPrivate: boolean, ttlSeconds = 3600): string {
+  if (!isPrivate || !rawUrlOrPath || typeof rawUrlOrPath !== 'string') {
+    return rawUrlOrPath;
+  }
+  const idx = rawUrlOrPath.indexOf('/uploads/');
+  if (idx === -1) return rawUrlOrPath;
+
+  const prefix = rawUrlOrPath.slice(0, idx + '/uploads/'.length);
+  const rest = rawUrlOrPath.slice(idx + '/uploads/'.length);
+  const [keyAndQuery, hash = ''] = rest.split('#', 2);
+  const [rawKey, rawQuery = ''] = keyAndQuery.split('?', 2);
+  let decodedKey = rawKey;
+  try {
+    decodedKey = decodeURIComponent(rawKey);
+  } catch {
+    return rawUrlOrPath;
+  }
+  const token = createSignedUploadToken(decodedKey, ttlSeconds);
+  const params = new URLSearchParams(rawQuery);
+  params.set('st', token);
+  const queryStr = params.toString();
+  return `${prefix}${rawKey}${queryStr ? `?${queryStr}` : ''}${hash ? `#${hash}` : ''}`;
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: User;
   authMethod?: 'apiKey' | 'bearer';
@@ -91,7 +149,7 @@ export interface AuthenticatedRequest extends Request {
 export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | undefined> {
   if (!tokenOrKey || typeof tokenOrKey !== 'string') return undefined;
 
-  // 1. Direct API Key check (must strictly exist in DB; never guess/fallback to admin)
+  // 1. Direct API Key check (must strictly exist in DB and not be revoked)
   if (tokenOrKey.startsWith('mb_live_') || tokenOrKey.startsWith('mb_')) {
     const user = db.findUserByApiKey(tokenOrKey);
     if (user) return user;
@@ -130,6 +188,7 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
       return db.createUserWithFirebase({
         firebaseUid,
         email,
+        emailVerified: payload.email_verified === true,
         name,
         avatarUrl,
         phoneNumber
