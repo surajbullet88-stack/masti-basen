@@ -94,29 +94,62 @@ export function getJwtSecret(): string {
   return generated;
 }
 
-export function createSignedUploadToken(storageKey: string, ttlSeconds = 3600): string {
-  const cleanKey = String(storageKey || '').replace(/^\/+/, '');
-  const boundedTtl = Math.max(60, Math.min(86400, Math.floor(ttlSeconds)));
-  const exp = Math.floor(Date.now() / 1000) + boundedTtl;
-  const encoder = new TextEncoder();
-  const sig = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(`upload:${cleanKey}:${exp}`)));
-  return `${exp}.${sig}`;
+export function getTrustedBaseUrl(req: any): string {
+  const proto = req?.protocol === 'http' ? 'http' : 'https';
+  const rawHost = String(req?.hostname || req?.headers?.host || 'localhost').trim();
+  const safeHost = /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost';
+  return `${proto}://${safeHost}`;
 }
 
-export function verifySignedUploadToken(storageKey: string, rawToken: unknown): boolean {
-  if (typeof rawToken !== 'string' || !rawToken.includes('.')) return false;
-  const [expStr, sigHex] = rawToken.trim().split('.', 2);
-  if (!expStr || !sigHex || !/^\d+$/.test(expStr)) return false;
+export function createSignedUploadToken(
+  storageKey: string,
+  ttlSeconds = 3600,
+  tokenVersion = 1,
+  mediaId = ''
+): string {
+  const cleanKey = String(storageKey || '').replace(/^\/+/, '');
+  const boundedTtl = Math.max(60, Math.min(86400, Math.floor(ttlSeconds)));
+  const ver = Math.max(1, Math.floor(Number(tokenVersion) || 1));
+  const mId = String(mediaId || '');
+  const exp = Math.floor(Date.now() / 1000) + boundedTtl;
+  const encoder = new TextEncoder();
+  const payload = `upload:${cleanKey}:${exp}:${ver}:${mId}`;
+  const sig = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(payload)));
+  return `${exp}.${ver}.${sig}`;
+}
+
+export function verifySignedUploadToken(
+  storageKey: string,
+  rawToken: unknown,
+  expectedVersion = 1,
+  mediaId = ''
+): boolean {
+  if (typeof rawToken !== 'string') return false;
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, verStr, sigHex] = parts;
+  if (!expStr || !verStr || !sigHex || !/^\d+$/.test(expStr) || !/^\d+$/.test(verStr)) return false;
   const exp = Number(expStr);
+  const ver = Number(verStr);
+  const targetVer = Math.max(1, Math.floor(Number(expectedVersion) || 1));
   if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  if (!Number.isFinite(ver) || ver !== targetVer) return false;
 
   const cleanKey = String(storageKey || '').replace(/^\/+/, '');
+  const mId = String(mediaId || '');
   const encoder = new TextEncoder();
-  const expected = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(`upload:${cleanKey}:${exp}`)));
+  const payload = `upload:${cleanKey}:${exp}:${ver}:${mId}`;
+  const expected = bytesToHex(hmac(sha256, encoder.encode(getJwtSecret()), encoder.encode(payload)));
   return timingSafeHexEqual(sigHex.toLowerCase(), expected.toLowerCase());
 }
 
-export function signUploadUrlPath(rawUrlOrPath: string, isPrivate: boolean, ttlSeconds = 3600): string {
+export function signUploadUrlPath(
+  rawUrlOrPath: string,
+  isPrivate: boolean,
+  ttlSeconds = 3600,
+  tokenVersion = 1,
+  mediaId = ''
+): string {
   if (!isPrivate || !rawUrlOrPath || typeof rawUrlOrPath !== 'string') {
     return rawUrlOrPath;
   }
@@ -133,7 +166,7 @@ export function signUploadUrlPath(rawUrlOrPath: string, isPrivate: boolean, ttlS
   } catch {
     return rawUrlOrPath;
   }
-  const token = createSignedUploadToken(decodedKey, ttlSeconds);
+  const token = createSignedUploadToken(decodedKey, ttlSeconds, tokenVersion, mediaId);
   const params = new URLSearchParams(rawQuery);
   params.set('st', token);
   const queryStr = params.toString();
