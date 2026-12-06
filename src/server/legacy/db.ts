@@ -321,6 +321,7 @@ class Database {
       email: ownerEmail,
       passwordHash: primaryPasswordHash,
       role: 'admin',
+      emailVerified: true,
       isVerified: true,
       apiKey: ownerApiKey,
       createdAt: new Date().toISOString(),
@@ -414,6 +415,7 @@ class Database {
         email: 'rajkalikumar8789@gmail.com',
         passwordHash: primaryPasswordHash,
         role: 'admin',
+        emailVerified: true,
         isVerified: true,
         apiKey: configuredMasterKey,
         createdAt: new Date().toISOString(),
@@ -789,6 +791,7 @@ class Database {
       followersCount: 0,
       followingCount: 0,
       role: 'user',
+      emailVerified: false,
       isVerified: false,
       monetizationStatus: 'disabled',
       passwordHash: 'app_synced',
@@ -908,9 +911,9 @@ class Database {
       throw err;
     }
     const cleanId = String(identifier || '').trim().toLowerCase();
-    const user = this.data.users.find(
-      u => u.id.toLowerCase() === cleanId || 
-           u.email.toLowerCase() === cleanId || 
+    const user = this.findUserByIdentifier(identifier) || this.data.users.find(
+      u => u.id.toLowerCase() === cleanId ||
+           u.email.toLowerCase() === cleanId ||
            (u.username && u.username.toLowerCase() === cleanId)
     );
 
@@ -1085,21 +1088,46 @@ class Database {
     return { success: true, user, oldUserId: oldId };
   }
 
-  // Bulk update Blue Tick for multiple users at once
-  bulkSetVerification(userIds: string[], isVerified: boolean): { updatedCount: number; success: boolean } {
+  // Bulk update Blue Tick for multiple users at once (blocks admin self-targeting)
+  bulkSetVerification(
+    userIds: string[],
+    isVerified: boolean,
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string; role?: string }
+  ): { updatedCount: number; success: boolean } {
     if (!Array.isArray(userIds) || userIds.length === 0) {
       return { updatedCount: 0, success: true };
     }
 
-    const idSet = new Set(userIds.map(id => String(id || '').trim().toLowerCase()));
-    let updatedCount = 0;
-
-    for (const u of this.data.users) {
-      if (idSet.has(u.id.toLowerCase()) || (u.email && idSet.has(u.email.toLowerCase()))) {
-        u.isVerified = Boolean(isVerified);
-        u.updatedAt = new Date().toISOString();
-        updatedCount++;
+    const resolvedTargets: User[] = [];
+    const seenIds = new Set<string>();
+    for (const rawId of userIds) {
+      const cleanRaw = String(rawId || '').trim();
+      if (!cleanRaw) continue;
+      if (actingAdmin && this.isSelfTarget(actingAdmin, cleanRaw)) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
       }
+      const u = this.findUserByIdentifier(cleanRaw);
+      if (u) {
+        if (actingAdmin && this.isSelfTarget(actingAdmin, u)) {
+          const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+          err.statusCode = 403;
+          throw err;
+        }
+        if (!seenIds.has(u.id)) {
+          seenIds.add(u.id);
+          resolvedTargets.push(u);
+        }
+      }
+    }
+
+    let updatedCount = 0;
+    const nowIso = new Date().toISOString();
+    for (const u of resolvedTargets) {
+      u.isVerified = Boolean(isVerified);
+      u.updatedAt = nowIso;
+      updatedCount++;
     }
 
     if (updatedCount > 0) {
@@ -1112,6 +1140,15 @@ class Database {
   private isApiKeyRevoked(apiKey: string): boolean {
     if (!apiKey) return false;
     return Array.isArray(this.data.revoked_api_keys) && this.data.revoked_api_keys.includes(apiKey);
+  }
+
+  isVerifiedAccount(user?: User | null): boolean {
+    if (!user) return false;
+    if (user.emailVerified === true) return true;
+    if (user.authProvider === 'phone' && Boolean(user.firebaseUid) && Boolean(user.phoneNumber)) {
+      return true;
+    }
+    return false;
   }
 
   private normalizeUsername(raw?: string): string {
@@ -1141,21 +1178,10 @@ class Database {
     );
   }
 
-  private assertUniqueIdentityFields(
-    fields: { email?: string; username?: string; phoneNumber?: string },
+  assertUniqueNonEmailIdentityFields(
+    fields: { username?: string; phoneNumber?: string },
     excludeUserId?: string
   ): void {
-    if (fields.email) {
-      const cleanEmail = String(fields.email).trim().toLowerCase();
-      const conflictEmail = this.data.users.find(
-        u => u.id !== excludeUserId && u.email && u.email.toLowerCase() === cleanEmail
-      );
-      if (conflictEmail) {
-        const err: any = new Error('An account with this email already exists.');
-        err.statusCode = 409;
-        throw err;
-      }
-    }
     if (fields.username) {
       if (this.findUserByUsernameConflict(fields.username, excludeUserId)) {
         const err: any = new Error('Username is already taken by another user.');
@@ -1172,21 +1198,55 @@ class Database {
     }
   }
 
+  private assertUniqueIdentityFields(
+    fields: { email?: string; username?: string; phoneNumber?: string },
+    excludeUserId?: string
+  ): void {
+    if (fields.email) {
+      const cleanEmail = String(fields.email).trim().toLowerCase();
+      const conflictEmail = this.data.users.find(
+        u => u.id !== excludeUserId && u.email && u.email.toLowerCase() === cleanEmail
+      );
+      if (conflictEmail) {
+        const err: any = new Error('An account with this email already exists.');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    this.assertUniqueNonEmailIdentityFields(fields, excludeUserId);
+  }
+
   createUserWithFirebase(params: {
     firebaseUid: string;
     email?: string;
     emailVerified?: boolean;
+    authProvider?: 'email' | 'google' | 'phone' | 'firebase';
     name?: string;
     avatarUrl?: string;
     phoneNumber?: string;
     username?: string;
   }): User {
+    // Reject any email-based Firebase login/sync without verified email BEFORE account lookup to eliminate email-existence oracles
+    if (params.email && params.emailVerified !== true) {
+      const err: any = new Error('Verified email is required before signing in.');
+      err.statusCode = 403;
+      throw err;
+    }
+
     // Check if user already exists by firebaseUid or id
     const existingByUid = this.findUserByFirebaseUid(params.firebaseUid) || this.findUserByIdentifier(params.firebaseUid);
     if (existingByUid) {
       let updated = false;
       if (!existingByUid.firebaseUid) {
         existingByUid.firebaseUid = params.firebaseUid;
+        updated = true;
+      }
+      if (params.email && params.emailVerified === true && existingByUid.emailVerified !== true) {
+        existingByUid.emailVerified = true;
+        updated = true;
+      }
+      if (params.authProvider && existingByUid.authProvider !== params.authProvider) {
+        existingByUid.authProvider = params.authProvider;
         updated = true;
       }
       if (
@@ -1218,15 +1278,10 @@ class Database {
       return existingByUid;
     }
 
-    // Account recovery / linking by email REQUIRES verified email proof
+    // Account recovery / linking by email (already guaranteed emailVerified === true above)
     if (params.email) {
       const existingByEmail = this.findUserByEmail(params.email);
       if (existingByEmail) {
-        if (params.emailVerified !== true) {
-          const err: any = new Error('Verified email is required before linking or recovering an existing account.');
-          err.statusCode = 403;
-          throw err;
-        }
         if (existingByEmail.firebaseUid && existingByEmail.firebaseUid !== params.firebaseUid) {
           const prevIds: string[] = Array.isArray((existingByEmail as any).previousIds)
             ? (existingByEmail as any).previousIds
@@ -1236,6 +1291,10 @@ class Database {
           }
         }
         existingByEmail.firebaseUid = params.firebaseUid;
+        existingByEmail.emailVerified = true;
+        if (params.authProvider) {
+          existingByEmail.authProvider = params.authProvider;
+        }
         if (!existingByEmail.apiKey) {
           existingByEmail.apiKey = generateRandomApiKey();
         }
@@ -1269,7 +1328,10 @@ class Database {
 
     const id = 'usr_' + uuidv4().slice(0, 8);
     const apiKey = generateRandomApiKey();
-    const email = (params.email || `${params.firebaseUid}@users.mastibase.app`).toLowerCase();
+    const fallbackPhoneEmail = params.phoneNumber
+      ? `phone_${params.phoneNumber.replace(/\D/g, '')}@mastibash.local`
+      : `${params.firebaseUid}@users.mastibase.app`;
+    const email = (params.email || fallbackPhoneEmail).toLowerCase();
     const displayName = params.name || params.email?.split('@')[0] || `Masti Creator ${params.firebaseUid.slice(0, 5)}`;
     let username = params.username
       ? this.normalizeUsername(params.username)
@@ -1285,7 +1347,8 @@ class Database {
       name: displayName,
       email,
       phoneNumber: params.phoneNumber,
-      authProvider: 'firebase',
+      authProvider: params.authProvider || 'firebase',
+      emailVerified: params.emailVerified === true,
       avatarUrl: params.avatarUrl || '',
       bio: '',
       socialLinks: {},
@@ -1445,6 +1508,7 @@ class Database {
       email: cleanEmail,
       phoneNumber: userData.phoneNumber,
       authProvider: userData.authProvider || 'email',
+      emailVerified: false,
       passwordHash,
       role: userData.role || 'user',
       apiKey,
@@ -1482,6 +1546,7 @@ class Database {
         username: cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase(),
         email: cleanEmail,
         authProvider: 'email',
+        emailVerified: false,
         passwordHash: '',
         role,
         apiKey,
@@ -1939,7 +2004,7 @@ class Database {
     return newMedia;
   }
 
-  updateMediaFile(id: string, updates: Partial<MediaFile>): MediaFile | undefined {
+  updateMediaFile(id: string, updates: Partial<MediaFile> & { revokeLinks?: boolean }): MediaFile | undefined {
     const index = this.data.media_files.findIndex(m => m.id === id);
     if (index === -1) return undefined;
 
@@ -1951,6 +2016,7 @@ class Database {
         key === 'id' ||
         key === 'createdAt' ||
         key === 'tokenVersion' ||
+        key === 'revokeLinks' ||
         key === '__proto__' ||
         key === 'constructor' ||
         key === 'prototype'
@@ -1985,6 +2051,8 @@ class Database {
     }
 
     const shouldBumpTokenVersion =
+      updates?.revokeLinks === true ||
+      safeUpdates.visibility === 'private' ||
       (safeUpdates.visibility !== undefined && safeUpdates.visibility !== current.visibility) ||
       (safeUpdates.userId !== undefined && safeUpdates.userId !== current.userId) ||
       (safeUpdates.storedName !== undefined && safeUpdates.storedName !== current.storedName) ||
@@ -2968,10 +3036,13 @@ class Database {
           ? String(viewerId).trim()
           : '';
       const viewerUser = rawViewer ? this.findUserByIdentifier(rawViewer) : undefined;
-      const canonicalViewerId = rawViewer
-        ? (viewerUser?.id || this.resolveCanonicalUserId(rawViewer))
-        : '';
-      const viewerAliases = rawViewer ? this.getUserAliasIds(viewerUser, rawViewer) : new Set<string>();
+      const canonicalViewerId = viewerUser ? viewerUser.id : '';
+      const viewerAliases = viewerUser ? this.getUserAliasIds(viewerUser, rawViewer) : new Set<string>();
+      const hasVerifiedViewerIdentity = Boolean(viewerUser && this.isVerifiedAccount(viewerUser));
+      const hasGenuineWatchEngagement =
+        hasExplicitWatchTime &&
+        Number(telemetry?.watchTimeSec) >= 2 &&
+        telemetry?.skipped !== true;
 
       const isSelfView = Boolean(
         canonicalViewerId &&
@@ -2982,6 +3053,8 @@ class Database {
       if (
         media.mediaType === 'video' &&
         canonicalViewerId &&
+        hasVerifiedViewerIdentity &&
+        hasGenuineWatchEngagement &&
         !isSelfView &&
         ownerUser?.role !== 'admin'
       ) {
@@ -3159,37 +3232,8 @@ class Database {
     const panNumber = rawPan ? rawPan.toUpperCase().replace(/\s+/g, '').slice(0, 10) : undefined;
     const panHolderName = str('panHolderName', 'pan_holder_name', 'panName', 'pan_name', 'panCardName', 'pan_card_name', 'nameOnPan');
 
-    const rawStatusStr = str('panVerificationStatus', 'pan_verification_status', 'panStatus', 'pan_status', 'kycStatus');
-    const rawBool = merged.panVerified ?? merged.pan_verified ?? merged.isPanVerified ?? merged.is_pan_verified;
-
-    let panVerificationStatus: PanVerificationStatus | undefined;
-    let panVerified: boolean | undefined;
-
-    if (rawStatusStr) {
-      const lower = rawStatusStr.toLowerCase();
-      if (lower === 'verified' || lower === 'approved' || lower === 'valid' || lower === 'true') {
-        panVerificationStatus = 'verified';
-        panVerified = true;
-      } else if (lower === 'rejected' || lower === 'failed' || lower === 'invalid') {
-        panVerificationStatus = 'rejected';
-        panVerified = false;
-      } else if (lower === 'pending' || lower === 'in_review' || lower === 'submitted') {
-        panVerificationStatus = 'pending';
-        panVerified = false;
-      } else if (lower === 'unverified') {
-        panVerificationStatus = 'unverified';
-        panVerified = false;
-      }
-    }
-
-    if (rawBool !== undefined && rawBool !== null && rawBool !== '') {
-      const boolVal = rawBool === true || String(rawBool).toLowerCase() === 'true' || rawBool === 1 || String(rawBool) === '1';
-      panVerified = boolVal;
-      if (!panVerificationStatus) {
-        panVerificationStatus = boolVal ? 'verified' : (panNumber ? 'pending' : 'unverified');
-      }
-    }
-
+    // SECURITY: Never accept client-supplied panVerified or panVerificationStatus flags from payout setup/request payloads.
+    // Only an admin invoking verifyPayoutPan(...) on another creator's payout can mark a PAN as verified.
     const country = str('country', 'countryName', 'country_name');
     const state = str('state', 'stateName', 'state_name', 'province');
     const post = str('post', 'postOffice', 'post_office', 'po');
@@ -3211,8 +3255,6 @@ class Database {
       ...(phonepeUpiId ? { phonepeUpiId } : {}),
       ...(panNumber ? { panNumber } : {}),
       ...(panHolderName ? { panHolderName } : {}),
-      ...(panVerified !== undefined ? { panVerified } : {}),
-      ...(panVerificationStatus ? { panVerificationStatus } : {}),
       ...(country ? { country } : {}),
       ...(state ? { state } : {}),
       ...(post ? { post } : {}),
@@ -3539,11 +3581,11 @@ class Database {
     const nowIso = new Date().toISOString();
 
     const nextPanNumber = kyc.panNumber ?? existingBank.panNumber;
-    const nextPanStatus: PanVerificationStatus =
-      kyc.panVerificationStatus ||
-      (kyc.panVerified === true ? 'verified' : kyc.panVerified === false ? (nextPanNumber ? 'pending' : 'unverified') : existingBank.panVerificationStatus) ||
-      (nextPanNumber ? 'pending' : 'unverified');
-    const nextPanVerified = kyc.panVerified ?? (nextPanStatus === 'verified' ? true : existingBank.panVerified ?? false);
+    const panChanged = Boolean(kyc.panNumber && kyc.panNumber !== existingBank.panNumber);
+    const nextPanStatus: PanVerificationStatus = panChanged
+      ? 'pending'
+      : (existingBank.panVerificationStatus || (nextPanNumber ? 'pending' : 'unverified'));
+    const nextPanVerified = !panChanged && nextPanStatus === 'verified' && existingBank.panVerified === true;
 
     const nextBankDetails: PayoutBankKycDetails = {
       ...existingBank,
@@ -3580,8 +3622,14 @@ class Database {
   verifyPayoutPan(
     payoutIdOrUserId: string,
     panVerified: boolean,
-    panVerificationStatus?: PanVerificationStatus
+    panVerificationStatus?: PanVerificationStatus,
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string; role?: string }
   ): { payout?: PayoutTransaction; monetization?: MonetizationData } {
+    if (actingAdmin && this.isSelfTarget(actingAdmin, payoutIdOrUserId)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
+    }
     const nextStatus: PanVerificationStatus = panVerificationStatus || (panVerified ? 'verified' : 'rejected');
     const nextBool = nextStatus === 'verified' ? true : Boolean(panVerified);
     const nowIso = new Date().toISOString();
@@ -3590,6 +3638,12 @@ class Database {
     const targetUser = payout
       ? (this.findUserById(payout.userId) || this.findUserByIdentifier(payout.userId))
       : this.findUserByIdentifier(payoutIdOrUserId);
+
+    if (actingAdmin && ((payout && this.isPayoutOwnedByUser(payout, actingAdmin)) || (targetUser && this.isSelfTarget(actingAdmin, targetUser)))) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
+    }
 
     if (payout) {
       payout.panVerified = nextBool;
@@ -4145,6 +4199,12 @@ class Database {
       undefined;
 
     const savedBank = monetization.bankDetails || {};
+    const effectivePan = normalizedExtra.panNumber || savedBank.panNumber;
+    const panChanged = Boolean(normalizedExtra.panNumber && normalizedExtra.panNumber !== savedBank.panNumber);
+    const serverPanVerified = Boolean(effectivePan) && !panChanged && savedBank.panVerified === true && savedBank.panVerificationStatus === 'verified';
+    const serverPanStatus: PanVerificationStatus = !effectivePan
+      ? 'unverified'
+      : (serverPanVerified ? 'verified' : (savedBank.panVerificationStatus === 'rejected' && !panChanged ? 'rejected' : 'pending'));
     const parsed = this.parseOrFormatPayoutDetails({
       method,
       accountInfo: (accountInfo && accountInfo.trim().length > 0)
@@ -4159,8 +4219,8 @@ class Database {
       phonepeUpiId: normalizedExtra.phonepeUpiId || savedBank.phonepeUpiId,
       panNumber: normalizedExtra.panNumber || savedBank.panNumber,
       panHolderName: normalizedExtra.panHolderName || savedBank.panHolderName,
-      panVerified: normalizedExtra.panVerified ?? savedBank.panVerified,
-      panVerificationStatus: normalizedExtra.panVerificationStatus || savedBank.panVerificationStatus,
+      panVerified: serverPanVerified,
+      panVerificationStatus: serverPanStatus,
       country: normalizedExtra.country || savedBank.country,
       state: normalizedExtra.state || savedBank.state,
       post: normalizedExtra.post || savedBank.post,
@@ -4547,7 +4607,7 @@ class Database {
       err.statusCode = 404;
       throw err;
     }
-    if ((status === 'completed' || status === 'approved') && actingAdmin && this.isPayoutOwnedByUser(payout, actingAdmin)) {
+    if (actingAdmin && this.isPayoutOwnedByUser(payout, actingAdmin)) {
       const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
       err.statusCode = 403;
       throw err;
@@ -4615,10 +4675,18 @@ class Database {
     return payout;
   }
 
-  deletePayout(payoutId: string): boolean {
+  deletePayout(
+    payoutId: string,
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string }
+  ): boolean {
     const index = this.data.payouts.findIndex(p => p.id === payoutId);
     if (index === -1) {
       throw new Error('Payout request not found.');
+    }
+    if (actingAdmin && this.isPayoutOwnedByUser(this.data.payouts[index], actingAdmin)) {
+      const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+      err.statusCode = 403;
+      throw err;
     }
     // Note: Only deletes from pending/active requests queue; NEVER deletes from permanent transaction_history
     this.data.payouts.splice(index, 1);
@@ -4626,8 +4694,19 @@ class Database {
     return true;
   }
 
-  deletePayouts(payoutIds: string[]): number {
+  deletePayouts(
+    payoutIds: string[],
+    actingAdmin?: { id?: string; email?: string; firebaseUid?: string; username?: string }
+  ): number {
     const idSet = new Set(payoutIds);
+    if (actingAdmin) {
+      const ownPayout = this.data.payouts.find(p => idSet.has(p.id) && this.isPayoutOwnedByUser(p, actingAdmin));
+      if (ownPayout) {
+        const err: any = new Error(SELF_TARGET_ADMIN_ERROR);
+        err.statusCode = 403;
+        throw err;
+      }
+    }
     const before = this.data.payouts.length;
     // Note: Never removes permanent transaction_history records
     this.data.payouts = this.data.payouts.filter(p => !idSet.has(p.id));
@@ -6559,7 +6638,10 @@ class Database {
           return false;
         }
         const evViewerUser = this.findUserByIdentifier(rawEvViewer);
-        const evViewerCanonical = evViewerUser?.id || this.resolveCanonicalUserId(rawEvViewer);
+        if (!evViewerUser || !this.isVerifiedAccount(evViewerUser)) {
+          return false;
+        }
+        const evViewerCanonical = evViewerUser.id;
         const evViewerAliases = this.getUserAliasIds(evViewerUser, rawEvViewer);
         // Reject creator self-views (direct or via aliases/emails)
         if (aliases.has(evViewerCanonical.toLowerCase()) || Array.from(evViewerAliases).some(a => aliases.has(a))) {
