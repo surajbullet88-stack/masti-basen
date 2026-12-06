@@ -94,10 +94,52 @@ export function getJwtSecret(): string {
   return generated;
 }
 
+const SAFE_HOST_RE = /^[a-zA-Z0-9._-]+(:\d{1,5})?$/;
+
+export function isLoopbackHostname(rawHost?: string | null): boolean {
+  if (!rawHost) return true;
+  const trimmed = String(rawHost).trim().toLowerCase();
+  const hostOnly = trimmed.startsWith('[')
+    ? (trimmed.match(/^\[([^\]]+)\]/)?.[1] || '')
+    : (trimmed.split(':')[0] || '');
+  return (
+    !hostOnly ||
+    hostOnly === 'localhost' ||
+    hostOnly === '127.0.0.1' ||
+    hostOnly === '0.0.0.0' ||
+    hostOnly === '::1' ||
+    hostOnly.endsWith('.localhost')
+  );
+}
+
+export function normalizeMediaBaseUrl(rawUrl: string | undefined, baseUrl = ''): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) {
+    return baseUrl ? `${baseUrl}${trimmed}` : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (isLoopbackHostname(parsed.hostname)) {
+      const rel = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      return baseUrl ? `${baseUrl}${rel}` : rel;
+    }
+  } catch {
+    // Keep non-URL strings unchanged
+  }
+  return trimmed;
+}
+
 export function getTrustedBaseUrl(req: any): string {
   const proto = req?.protocol === 'http' ? 'http' : 'https';
-  const rawHost = String(req?.hostname || req?.headers?.host || 'localhost').trim();
-  const safeHost = /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost';
+  const headerHost = String(req?.headers?.host || '').split(',')[0]?.trim() || '';
+  const rawHostname = String(req?.hostname || '').trim();
+  const candidates = [headerHost, rawHostname].filter(Boolean);
+  const safeHost = candidates.find((candidate) => SAFE_HOST_RE.test(candidate));
+  if (!safeHost || isLoopbackHostname(safeHost)) {
+    return '';
+  }
   return `${proto}://${safeHost}`;
 }
 
