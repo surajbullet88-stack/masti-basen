@@ -9,6 +9,7 @@ import {
   AuthenticatedRequest,
   authenticate,
   optionalAuth,
+  getTrustedBaseUrl,
   signUploadUrlPath
 } from '../middleware/auth';
 import { MediaType } from '@/legacy-app/types';
@@ -22,20 +23,23 @@ import {
   saveHlsVariantAssets
 } from '../services/videoQuality';
 import {
-  resolveAndValidateRemoteUrl,
   validateRemoteMediaUrl,
   validateSafeAssetUrl
 } from '../services/urlSafety';
 import {
   MAX_UPLOAD_FILE_BYTES,
   MAX_UPLOAD_FILES,
+  MAX_HLS_PLAYLIST_BYTES,
+  MAX_HLS_SEGMENT_BYTES,
+  MAX_HLS_SEGMENTS_COUNT,
+  MAX_HLS_TOTAL_BYTES,
   sanitizeFolderName,
   sanitizeUploadFilename,
   validateUploadFile
 } from '../services/uploadSafety';
 
 const router = Router();
-const UPLOADS_DIR = path.resolve('/', 'uploads');
+const UPLOADS_DIR = path.resolve('/tmp', 'mastibase-uploads');
 
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -94,39 +98,38 @@ const posterUpload = multer({
 
 // Helper to construct public URL (both absolute and relative supported)
 const getPublicFileUrl = (req: any, storedName: string) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  if (host) {
-    return `${proto}://${host}/uploads/${storedName}`;
+  const baseUrl = getTrustedBaseUrl(req);
+  if (baseUrl) {
+    return `${baseUrl}/uploads/${storedName}`;
   }
   return `/uploads/${storedName}`;
 };
 
 const enrichMediaItem = (item: any, req: any) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const baseUrl = host ? `${proto}://${host}` : '';
+  const baseUrl = getTrustedBaseUrl(req);
   const isPrivate = item.visibility === 'private';
+  const tokenVersion = Math.max(1, Number(item.tokenVersion) || 1);
+  const canSeePrivateMeta = Boolean(req?.user && (req.user.role === 'admin' || req.user.id === item.userId));
 
   let fullUrl = item.fileUrl || '';
   if (fullUrl.startsWith('/uploads/')) {
-    fullUrl = signUploadUrlPath(fullUrl, isPrivate);
+    fullUrl = signUploadUrlPath(fullUrl, isPrivate, 3600, tokenVersion, item.id);
   }
   if (fullUrl.startsWith('/')) {
     fullUrl = `${baseUrl}${fullUrl}`;
   } else if (isPrivate && fullUrl.includes('/uploads/')) {
-    fullUrl = signUploadUrlPath(fullUrl, true);
+    fullUrl = signUploadUrlPath(fullUrl, true, 3600, tokenVersion, item.id);
   }
 
   let posterFullUrl = item.posterUrl ? String(item.posterUrl) : '';
   if (posterFullUrl) {
     if (posterFullUrl.startsWith('/uploads/')) {
-      posterFullUrl = signUploadUrlPath(posterFullUrl, isPrivate);
+      posterFullUrl = signUploadUrlPath(posterFullUrl, isPrivate, 3600, tokenVersion, item.id);
     }
     if (posterFullUrl.startsWith('/')) {
       posterFullUrl = `${baseUrl}${posterFullUrl}`;
     } else if (isPrivate && posterFullUrl.includes('/uploads/')) {
-      posterFullUrl = signUploadUrlPath(posterFullUrl, true);
+      posterFullUrl = signUploadUrlPath(posterFullUrl, true, 3600, tokenVersion, item.id);
     }
   }
 
@@ -141,9 +144,10 @@ const enrichMediaItem = (item: any, req: any) => {
     : {};
 
   const counts = db.getMediaEngagementCounts(item.id);
+  const { userEmail: _ue, storedName: _sn, ...publicItem } = item;
 
   return {
-    ...item,
+    ...(canSeePrivateMeta ? item : publicItem),
     ...counts,
     viewsCount: item.viewsCount || 0,
     url: fullUrl,
@@ -267,30 +271,8 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         safePosterUrl = checkedPoster.url;
       }
 
-      let probedSize = Number(req.body.fileSize) || 0;
-      let probedMime = checked.mimeType;
-      // Only administrators may trigger server-side outbound metadata HEAD probes, and only after DNS resolution checks.
-      if (req.user?.role === 'admin') {
-        const resolvedRemote = await resolveAndValidateRemoteUrl(checked.url);
-        if (!resolvedRemote.ok) {
-          return res.status(400).json({ success: false, error: resolvedRemote.error });
-        }
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 2500);
-          const headRes = await fetch(resolvedRemote.url, { method: 'HEAD', redirect: 'manual', signal: ctrl.signal }).finally(() => clearTimeout(timer));
-          if (headRes.ok) {
-            const cl = Number(headRes.headers.get('content-length') || 0);
-            if (Number.isFinite(cl) && cl > 0) probedSize = cl;
-            const ct = headRes.headers.get('content-type') || '';
-            if (ct.startsWith('video/') || ct.includes('mpegurl')) {
-              probedMime = ct.split(';')[0].trim();
-            }
-          }
-        } catch {
-          // Ignore remote HEAD restrictions; URL record still imports cleanly
-        }
-      }
+      const probedSize = Number(req.body.fileSize) || 0;
+      const probedMime = checked.mimeType;
 
       const duration = req.body.duration ? parseFloat(req.body.duration) : undefined;
       const width = req.body.width ? parseInt(req.body.width, 10) : undefined;
@@ -542,20 +524,15 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
 });
 
 // 2. Get All Media (List with filtering, search, pagination, sorting, and userEmail filtering)
-router.get('/folders', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/folders', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const isGlobal = req.user?.role === 'admin';
     let folders = db.getAllFoldersWithStats();
-    
-    if (!isGlobal) {
-      if (req.user) {
-        // Non-admin sees ONLY their own folder
-        const myFolderName = (req.user.name || req.user.email.split('@')[0]).trim().replace(/[\/\\:*?"<>|]/g, '_');
-        folders = folders.filter(f => f.name === myFolderName || f.userId === req.user!.id || f.userEmail === req.user!.email);
-      } else {
-        // Unauthenticated guests see absolutely nothing (clean empty folders list)
-        folders = [];
-      }
+
+    if (!isGlobal && req.user) {
+      // Non-admin sees ONLY their own folder
+      const myFolderName = (req.user.name || req.user.email.split('@')[0]).trim().replace(/[\/\\:*?"<>|]/g, '_');
+      folders = folders.filter(f => f.name === myFolderName || f.userId === req.user!.id || f.userEmail === req.user!.email);
     }
 
     return res.json({
@@ -608,7 +585,7 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     }
 
     const items = db.getAllMedia(filter);
-    if (typeof (req as any)._sweepPendingAutoQuality === 'function') {
+    if (req.user && typeof (req as any)._sweepPendingAutoQuality === 'function') {
       (req as any)._sweepPendingAutoQuality();
     }
     const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
@@ -636,26 +613,28 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-// 2b. Get Media for Specific User by Email (Masti Video Personal Feed / Profile)
-router.get('/user/by-email/:email', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// 2b. Get Media for Specific User by Email (Protected: Admin or self only)
+router.get('/user/by-email/:email', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const rawEmail = decodeURIComponent(req.params.email).trim().toLowerCase();
     const type = req.query.type as 'image' | 'video' | 'audio' | undefined;
     const user = db.findUserByEmail(rawEmail);
-    const liveProfile = user ? db.getUserSyncedProfile(user.id) : null;
     const isPrivileged = Boolean(
       req.user &&
       (req.user.role === 'admin' ||
         req.user.email?.toLowerCase() === rawEmail ||
         (user && req.user.id === user.id))
     );
+    if (!isPrivileged) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+
+    const liveProfile = user ? db.getUserSyncedProfile(user.id) : null;
 
     const userMedia = db.getAllMedia({
       userEmail: rawEmail,
       mediaType: type
-    })
-      .filter(item => isPrivileged || item.visibility !== 'private')
-      .map(item => enrichMediaItem(item, req));
+    }).map(item => enrichMediaItem(item, req));
 
     const totalVideos = userMedia.filter(m => m.mediaType === 'video').length;
     const totalBytes = userMedia.reduce((sum, m) => sum + (m.fileSize || 0), 0);
@@ -665,10 +644,10 @@ router.get('/user/by-email/:email', optionalAuth, (req: AuthenticatedRequest, re
       user: user ? {
         id: user.id,
         name: user.name,
-        email: isPrivileged ? user.email : undefined,
+        email: user.email,
         avatarUrl: (user as any).avatarUrl || '',
         role: user.role,
-        ...(isPrivileged ? { apiKey: user.apiKey } : {}),
+        apiKey: user.apiKey,
         isVerified: liveProfile?.user?.isVerified ?? Boolean((user as any).isVerified),
         followersCount: liveProfile?.user?.followersCount ?? (user.followersCount || 0),
         followingCount: liveProfile?.user?.followingCount ?? (user.followingCount || 0),
@@ -753,10 +732,6 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
       return res.status(403).json({ success: false, error: 'Access denied: Private media file' });
     }
 
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
-    const proto = req.headers['x-forwarded-proto'] || 'https';
-    const base = host ? `${proto}://${host}` : '';
-
     const quality = normalizeQuality((req.query.quality as string) || 'auto');
     const variant = quality !== 'auto' ? item.qualityFiles?.[quality] : undefined;
 
@@ -773,9 +748,14 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
     res.setHeader('X-Video-Transcoded', variant ? 'true' : 'false');
 
     const isPrivate = item.visibility === 'private';
+    const tokenVersion = Math.max(1, Number((item as any).tokenVersion) || 1);
+
     if (variant) {
       const encodedVariant = variant.split('/').map(encodeURIComponent).join('/');
-      const redirectUrl = signUploadUrlPath(`${base}/uploads/${encodedVariant}`, isPrivate);
+      const redirectUrl = signUploadUrlPath(`/uploads/${encodedVariant}`, isPrivate, 3600, tokenVersion, item.id);
+      if (!redirectUrl.startsWith('/uploads/') || redirectUrl.startsWith('//') || redirectUrl.startsWith('/\\')) {
+        return res.status(400).json({ success: false, error: 'Blocked unsafe stream redirect' });
+      }
       return res.redirect(redirectUrl);
     }
     if (quality !== 'auto') {
@@ -786,11 +766,14 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
       if (!safeExternal.ok) {
         return res.status(400).json({ success: false, error: safeExternal.error });
       }
-      return res.redirect(safeExternal.url);
+      return res.status(200).json({ success: true, external: true, streamUrl: safeExternal.url });
     }
     if (item.storedName) {
       const encodedStored = item.storedName.split('/').map(encodeURIComponent).join('/');
-      const redirectUrl = signUploadUrlPath(`${base}/uploads/${encodedStored}`, isPrivate);
+      const redirectUrl = signUploadUrlPath(`/uploads/${encodedStored}`, isPrivate, 3600, tokenVersion, item.id);
+      if (!redirectUrl.startsWith('/uploads/') || redirectUrl.startsWith('//') || redirectUrl.startsWith('/\\')) {
+        return res.status(400).json({ success: false, error: 'Blocked unsafe stream redirect' });
+      }
       return res.redirect(redirectUrl);
     }
     if (item.fileUrl && !item.fileUrl.startsWith('/uploads/')) {
@@ -798,7 +781,7 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
       if (!safeExternal.ok) {
         return res.status(400).json({ success: false, error: safeExternal.error });
       }
-      return res.redirect(safeExternal.url);
+      return res.status(200).json({ success: true, external: true, streamUrl: safeExternal.url });
     }
     return res.status(404).json({ success: false, error: 'File not found in storage' });
   } catch (err: any) {
@@ -874,20 +857,63 @@ router.post('/:id/hls/:quality', authenticate, async (req: AuthenticatedRequest,
     }
     const fd: FormData | undefined = (req as any)._formData;
     let playlistText = typeof req.body?.playlist === 'string' ? req.body.playlist : '';
+    if (playlistText && Buffer.byteLength(playlistText, 'utf-8') > MAX_HLS_PLAYLIST_BYTES) {
+      return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+    }
     const segmentFiles: Array<{ filename: string; bytes: Uint8Array }> = [];
 
     if (fd) {
+      let segmentCount = 0;
+      let totalBytes = playlistText ? Buffer.byteLength(playlistText, 'utf-8') : 0;
       for (const [field, value] of fd.entries()) {
         if (typeof value === 'string') {
-          if (field === 'playlist' && !playlistText) playlistText = value;
+          if (field === 'playlist' && !playlistText) {
+            if (Buffer.byteLength(value, 'utf-8') > MAX_HLS_PLAYLIST_BYTES) {
+              return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+            }
+            totalBytes += Buffer.byteLength(value, 'utf-8');
+            if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+              return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+            }
+            playlistText = value;
+          }
           continue;
         }
         const f = value as File;
         const fname = path.posix.basename(f.name || field);
-        const bytes = new Uint8Array(await f.arrayBuffer());
-        if (fname.endsWith('.m3u8') || field === 'playlist') {
+        const isPlaylist = fname.endsWith('.m3u8') || field === 'playlist';
+        if (isPlaylist) {
+          if (f.size > MAX_HLS_PLAYLIST_BYTES) {
+            return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+          }
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.byteLength > MAX_HLS_PLAYLIST_BYTES) {
+            return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+          }
+          totalBytes += bytes.byteLength;
+          if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
           if (!playlistText) playlistText = new TextDecoder().decode(bytes);
         } else {
+          segmentCount += 1;
+          if (segmentCount > MAX_HLS_SEGMENTS_COUNT) {
+            return res.status(400).json({ success: false, error: `Too many HLS segments (max ${MAX_HLS_SEGMENTS_COUNT})` });
+          }
+          if (f.size > MAX_HLS_SEGMENT_BYTES) {
+            return res.status(413).json({ success: false, error: `HLS segment "${fname}" exceeds maximum allowed size` });
+          }
+          if (totalBytes + f.size > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.byteLength > MAX_HLS_SEGMENT_BYTES) {
+            return res.status(413).json({ success: false, error: `HLS segment "${fname}" exceeds maximum allowed size` });
+          }
+          totalBytes += bytes.byteLength;
+          if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
           segmentFiles.push({ filename: fname, bytes });
         }
       }
@@ -1210,25 +1236,10 @@ router.post('/batch-delete', authenticate, (req: AuthenticatedRequest, res: Resp
 });
 
 // 8. Stats Overview (Strictly scoped to authenticated user; Admin gets global stats)
-router.get('/stats/overview', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/stats/overview', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     if (!req.user) {
-      return res.json({
-        success: true,
-        data: {
-          totalFiles: 0,
-          totalVideos: 0,
-          totalImages: 0,
-          totalBytes: 0,
-          totalUsers: 0,
-          totalLikes: 0,
-          totalComments: 0,
-          totalShares: 0,
-          totalChats: 0,
-          folders: [],
-          tags: []
-        }
-      });
+      return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
     const isAdmin = req.user.role === 'admin';
     const stats = db.getStats(isAdmin ? undefined : req.user.id);

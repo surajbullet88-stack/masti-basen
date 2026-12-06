@@ -5,7 +5,7 @@ import path from 'pathe';
 import fs from '../shims/fs';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
+import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, getTrustedBaseUrl, signUploadUrlPath } from '../middleware/auth';
 import {
   buildQualityOptions,
   buildAdaptiveStreamMeta,
@@ -18,6 +18,10 @@ import { validateRemoteMediaUrl, validateSafeAssetUrl } from '../services/urlSaf
 import {
   MAX_UPLOAD_FILE_BYTES,
   MAX_UPLOAD_FILES,
+  MAX_HLS_PLAYLIST_BYTES,
+  MAX_HLS_SEGMENT_BYTES,
+  MAX_HLS_SEGMENTS_COUNT,
+  MAX_HLS_TOTAL_BYTES,
   sanitizeFolderName,
   sanitizeUploadFilename,
   validateUploadFile
@@ -31,11 +35,11 @@ const canAccessMedia = (media: any, user?: any): boolean => {
   return Boolean(user && (user.role === 'admin' || media.userId === user.id));
 };
 
-const signItemUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string): string => {
+const signItemUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string, tokenVersion = 1, mediaId = ''): string => {
   if (!rawUrl) return '';
   let target = rawUrl;
   if (isPrivate && target.includes('/uploads/')) {
-    target = signUploadUrlPath(target, true);
+    target = signUploadUrlPath(target, true, 3600, tokenVersion, mediaId);
   }
   return target.startsWith('/') ? `${baseUrl}${target}` : target;
 };
@@ -64,7 +68,7 @@ const extractWatchTelemetry = (body: any): WatchTelemetryInput => {
 };
 
 const router = Router();
-const UPLOADS_DIR = path.resolve('/', 'uploads');
+const UPLOADS_DIR = path.resolve('/tmp', 'mastibase-uploads');
 
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -101,11 +105,7 @@ const upload = multer({
   }
 });
 
-const getBaseUrl = (req: any) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  return host ? `${proto}://${host}` : '';
-};
+const getBaseUrl = (req: any) => getTrustedBaseUrl(req);
 
 const canAdminDelegate = (req: AuthenticatedRequest) =>
   req.user?.role === 'admin' && req.authMethod === 'apiKey';
@@ -169,7 +169,7 @@ const handleGetVideoFeed = (req: AuthenticatedRequest, res: Response) => {
 
     const feed = db.getVideoFeed(currentUserId, limitQuery, page, baseUrl, mode);
     const admob = db.getAdMobConfig();
-    if (typeof (req as any)._sweepPendingAutoQuality === 'function') {
+    if (req.user && typeof (req as any)._sweepPendingAutoQuality === 'function') {
       (req as any)._sweepPendingAutoQuality();
     }
 
@@ -466,7 +466,7 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
 router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const filter: any = { mediaType: 'video' };
-    if (req.query.userId) filter.userId = req.query.userId as string;
+    if (req.user && req.query.userId) filter.userId = req.query.userId as string;
     if (req.query.search) filter.search = req.query.search as string;
 
     const items = db.getAllMedia(filter).filter(item =>
@@ -474,7 +474,7 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       req.user?.role === 'admin' ||
       (req.user && item.userId === req.user.id)
     );
-    if (typeof (req as any)._sweepPendingAutoQuality === 'function') {
+    if (req.user && typeof (req as any)._sweepPendingAutoQuality === 'function') {
       (req as any)._sweepPendingAutoQuality();
     }
     const baseUrl = getBaseUrl(req);
@@ -484,10 +484,13 @@ router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       const adaptiveMeta = buildAdaptiveStreamMeta(item, baseUrl);
       const counts = db.getMediaEngagementCounts(item.id);
       const isPrivate = item.visibility === 'private';
-      const signedFileUrl = signItemUrl(item.fileUrl, isPrivate, baseUrl);
-      const signedPosterUrl = item.posterUrl ? signItemUrl(item.posterUrl, isPrivate, baseUrl) : undefined;
+      const tokenVersion = Math.max(1, Number((item as any).tokenVersion) || 1);
+      const canSeePrivateMeta = Boolean(req.user && (req.user.role === 'admin' || item.userId === req.user.id));
+      const signedFileUrl = signItemUrl(item.fileUrl, isPrivate, baseUrl, tokenVersion, item.id);
+      const signedPosterUrl = item.posterUrl ? signItemUrl(item.posterUrl, isPrivate, baseUrl, tokenVersion, item.id) : undefined;
+      const { userEmail: _ue, storedName: _sn, ...publicItem } = item as any;
       return {
-        ...item,
+        ...(canSeePrivateMeta ? item : publicItem),
         ...counts,
         url: signedFileUrl,
         fileUrl: signedFileUrl,
@@ -523,13 +526,16 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     const { qualities, qualityUrls } = buildQualityOptions(video.id, baseUrl, video.width, video.height, video.qualityFiles, video.hlsFiles);
     const adaptiveMeta = buildAdaptiveStreamMeta(video, baseUrl);
     const isPrivate = video.visibility === 'private';
-    const signedVideoUrl = signItemUrl(video.fileUrl, isPrivate, baseUrl);
-    const signedPosterUrl = video.posterUrl ? signItemUrl(video.posterUrl, isPrivate, baseUrl) : undefined;
+    const tokenVersion = Math.max(1, Number((video as any).tokenVersion) || 1);
+    const canSeePrivateMeta = Boolean(req.user && (req.user.role === 'admin' || video.userId === req.user.id));
+    const signedVideoUrl = signItemUrl(video.fileUrl, isPrivate, baseUrl, tokenVersion, video.id);
+    const signedPosterUrl = video.posterUrl ? signItemUrl(video.posterUrl, isPrivate, baseUrl, tokenVersion, video.id) : undefined;
+    const { userEmail: _ue, storedName: _sn, ...publicVideo } = video as any;
 
     return res.json({
       success: true,
       data: {
-        ...video,
+        ...(canSeePrivateMeta ? video : publicVideo),
         ...counts,
         url: signedVideoUrl,
         fileUrl: signedVideoUrl,
@@ -541,7 +547,6 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
         ...adaptiveMeta,
         profile: {
           id: creator?.id || video.userId,
-          firebaseUid: creator?.firebaseUid,
           name: creator?.name || video.userName,
           username: creator?.username,
           avatarUrl: (creator as any)?.avatarUrl || video.userAvatar || '',
@@ -629,20 +634,63 @@ router.post('/:id/hls/:quality', authenticate, async (req: AuthenticatedRequest,
     }
     const fd: FormData | undefined = (req as any)._formData;
     let playlistText = typeof req.body?.playlist === 'string' ? req.body.playlist : '';
+    if (playlistText && Buffer.byteLength(playlistText, 'utf-8') > MAX_HLS_PLAYLIST_BYTES) {
+      return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+    }
     const segmentFiles: Array<{ filename: string; bytes: Uint8Array }> = [];
 
     if (fd) {
+      let segmentCount = 0;
+      let totalBytes = playlistText ? Buffer.byteLength(playlistText, 'utf-8') : 0;
       for (const [field, value] of fd.entries()) {
         if (typeof value === 'string') {
-          if (field === 'playlist' && !playlistText) playlistText = value;
+          if (field === 'playlist' && !playlistText) {
+            if (Buffer.byteLength(value, 'utf-8') > MAX_HLS_PLAYLIST_BYTES) {
+              return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+            }
+            totalBytes += Buffer.byteLength(value, 'utf-8');
+            if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+              return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+            }
+            playlistText = value;
+          }
           continue;
         }
         const f = value as File;
         const fname = path.posix.basename(f.name || field);
-        const bytes = new Uint8Array(await f.arrayBuffer());
-        if (fname.endsWith('.m3u8') || field === 'playlist') {
+        const isPlaylist = fname.endsWith('.m3u8') || field === 'playlist';
+        if (isPlaylist) {
+          if (f.size > MAX_HLS_PLAYLIST_BYTES) {
+            return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+          }
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.byteLength > MAX_HLS_PLAYLIST_BYTES) {
+            return res.status(413).json({ success: false, error: 'HLS playlist exceeds maximum allowed size' });
+          }
+          totalBytes += bytes.byteLength;
+          if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
           if (!playlistText) playlistText = new TextDecoder().decode(bytes);
         } else {
+          segmentCount += 1;
+          if (segmentCount > MAX_HLS_SEGMENTS_COUNT) {
+            return res.status(400).json({ success: false, error: `Too many HLS segments (max ${MAX_HLS_SEGMENTS_COUNT})` });
+          }
+          if (f.size > MAX_HLS_SEGMENT_BYTES) {
+            return res.status(413).json({ success: false, error: `HLS segment "${fname}" exceeds maximum allowed size` });
+          }
+          if (totalBytes + f.size > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          if (bytes.byteLength > MAX_HLS_SEGMENT_BYTES) {
+            return res.status(413).json({ success: false, error: `HLS segment "${fname}" exceeds maximum allowed size` });
+          }
+          totalBytes += bytes.byteLength;
+          if (totalBytes > MAX_HLS_TOTAL_BYTES) {
+            return res.status(413).json({ success: false, error: 'Total HLS upload exceeds maximum allowed size' });
+          }
           segmentFiles.push({ filename: fname, bytes });
         }
       }
@@ -853,31 +901,27 @@ router.put('/social/profile/me', authenticate, (req: AuthenticatedRequest, res: 
   }
 });
 
-// GET /api/videos/social/profile/:userId - Public creator profile
-router.get('/social/profile/:userId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// GET /api/videos/social/profile/:userId - Authenticated creator summary (full synced profile only for admin or owner)
+router.get('/social/profile/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const resolvedId = db.resolveCanonicalUserId(req.params.userId);
-    const profile = db.getUserSyncedProfile(resolvedId);
     const isPrivileged = Boolean(req.user && (req.user.role === 'admin' || req.user.id === resolvedId));
     if (!isPrivileged) {
-      const { apiKey: _ak, email: _em, ...safeUser } = (profile.user || {}) as any;
-      const safeLikedIds = (profile.likedMediaIds || []).filter((id: string) => {
-        const m = db.getMediaById(id);
-        return !m || canAccessMedia(m, req.user);
-      });
+      const summary = db.getPublicCreatorSummary(resolvedId);
+      if (!summary) {
+        return res.status(404).json({ success: false, error: 'Creator not found' });
+      }
       return res.json({
         success: true,
         data: {
-          syncedAt: profile.syncedAt,
-          user: safeUser,
-          uploadedMedia: (profile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-          likedMediaIds: safeLikedIds,
-          followers: profile.followers,
-          following: profile.following,
-          recentChatsCount: 0
+          user: summary.user,
+          uploadedMedia: summary.uploadedMedia,
+          followersCount: summary.user.followersCount,
+          followingCount: summary.user.followingCount
         }
       });
     }
+    const profile = db.getUserSyncedProfile(resolvedId);
     return res.json({
       success: true,
       data: profile
@@ -1182,7 +1226,7 @@ router.delete('/social/comments/:commentId', authenticate, (req: AuthenticatedRe
 // ==========================================
 
 // GET /api/videos/social/users/:userId/follow-state
-router.get('/social/users/:userId/follow-state', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/social/users/:userId/follow-state', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const targetUserId = db.resolveCanonicalUserId(req.params.userId);
     const currentUserId = canAdminDelegate(req)
@@ -1222,20 +1266,42 @@ router.post('/social/users/:userId/follow', authenticate, (req: AuthenticatedReq
   }
 });
 
-// GET /api/videos/social/users/:userId/followers
-router.get('/social/users/:userId/followers', (req: Request, res: Response) => {
+// GET /api/videos/social/users/:userId/followers (Admin or self only)
+router.get('/social/users/:userId/followers', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const followers = db.getFollowers(db.resolveCanonicalUserId(req.params.userId));
+    const targetUserId = db.resolveCanonicalUserId(req.params.userId);
+    const targetUser = db.findUserByIdentifier(targetUserId);
+    const isSelfOrAdmin = Boolean(
+      req.user &&
+      (req.user.role === 'admin' ||
+        req.user.id === targetUserId ||
+        (req.user.email && targetUser?.email && req.user.email.toLowerCase() === targetUser.email.toLowerCase()))
+    );
+    if (!isSelfOrAdmin) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+    const followers = db.getFollowers(targetUserId);
     return res.json({ success: true, count: followers.length, data: followers });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// GET /api/videos/social/users/:userId/following
-router.get('/social/users/:userId/following', (req: Request, res: Response) => {
+// GET /api/videos/social/users/:userId/following (Admin or self only)
+router.get('/social/users/:userId/following', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
-    const following = db.getFollowing(db.resolveCanonicalUserId(req.params.userId));
+    const targetUserId = db.resolveCanonicalUserId(req.params.userId);
+    const targetUser = db.findUserByIdentifier(targetUserId);
+    const isSelfOrAdmin = Boolean(
+      req.user &&
+      (req.user.role === 'admin' ||
+        req.user.id === targetUserId ||
+        (req.user.email && targetUser?.email && req.user.email.toLowerCase() === targetUser.email.toLowerCase()))
+    );
+    if (!isSelfOrAdmin) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
+    }
+    const following = db.getFollowing(targetUserId);
     return res.json({ success: true, count: following.length, data: following });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1315,14 +1381,20 @@ router.all('/social/search', optionalAuth, (req: AuthenticatedRequest, res: Resp
       db.addSearchHistory(canonicalSearcher || searcherId, q);
     }
 
-    const videos = db.getAllMedia({ search: q, mediaType: 'video' }).filter(item =>
-      item.visibility !== 'private' ||
-      req.user?.role === 'admin' ||
-      (req.user && item.userId === req.user.id)
-    );
+    const videos = db.getAllMedia({ search: q, mediaType: 'video' })
+      .filter(item =>
+        item.visibility !== 'private' ||
+        req.user?.role === 'admin' ||
+        (req.user && item.userId === req.user.id)
+      )
+      .map(item => {
+        if (req.user?.role === 'admin' || (req.user && item.userId === req.user.id)) return item;
+        const { userEmail: _ue, storedName: _sn, ...pub } = item as any;
+        return pub;
+      });
     const creators = db.getPublicCreators()
       .filter(c => c.name.toLowerCase().includes(q.toLowerCase()) || (req.user?.role === 'admin' && c.email.toLowerCase().includes(q.toLowerCase())))
-      .map(c => req.user?.role === 'admin' ? c : { ...c, email: undefined });
+      .map(c => req.user?.role === 'admin' ? c : (({ email: _em, monetization: _mon, ...safe }) => safe)(c as any));
 
     return res.json({
       success: true,

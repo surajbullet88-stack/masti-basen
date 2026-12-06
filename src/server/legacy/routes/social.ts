@@ -1,16 +1,12 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
+import { AuthenticatedRequest, authenticate, getTrustedBaseUrl, optionalAuth, requireAdmin, signUploadUrlPath } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
 
 const router = Router();
 
-const getBaseUrl = (req: any) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  return host ? `${proto}://${host}` : '';
-};
+const getBaseUrl = (req: any) => getTrustedBaseUrl(req);
 
 const canAdminDelegate = (req: AuthenticatedRequest) =>
   req.user?.role === 'admin' && req.authMethod === 'apiKey';
@@ -21,11 +17,11 @@ const canAccessMedia = (media: any, user?: any): boolean => {
   return Boolean(user && (user.role === 'admin' || media.userId === user.id));
 };
 
-const signSocialMediaUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string): string => {
+const signSocialMediaUrl = (rawUrl: string | undefined, isPrivate: boolean, baseUrl: string, tokenVersion = 1, mediaId = ''): string => {
   if (!rawUrl) return '';
   let target = rawUrl;
   if (isPrivate && target.includes('/uploads/')) {
-    target = signUploadUrlPath(target, true);
+    target = signUploadUrlPath(target, true, 3600, tokenVersion, mediaId);
   }
   return target.startsWith('/') ? `${baseUrl}${target}` : target;
 };
@@ -178,7 +174,7 @@ router.post('/user/sync', authenticate, handleUserSync);
 router.put('/user/sync', authenticate, handleUserSync);
 
 // Get user profile & media back for Masti Video App (by userId or by email)
-router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifier', '/users/:identifier/profile', '/:identifier/profile', '/:identifier/synced'], optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifier', '/users/:identifier/profile', '/:identifier/profile'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
     const foundUser = db.findUserByIdentifier(identifier);
@@ -191,73 +187,37 @@ router.get(['/user/:identifier', '/user/:identifier/profile', '/users/:identifie
         req.user.email?.toLowerCase() === identifier.toLowerCase())
     );
 
-    const profile = db.getUserSyncedProfile(targetUserId);
-
-    if (!foundUser && profile.uploadedMedia.length === 0 && profile.followers.length === 0 && profile.following.length === 0) {
-      const userMedia = db.getAllMedia({ userEmail: identifier }).filter(m => isPrivileged || m.visibility !== 'private');
-      if (userMedia.length > 0) {
-        return res.json({
-          success: true,
-          data: {
-            syncedAt: new Date().toISOString(),
-            user: {
-              id: targetUserId,
-              name: identifier.split('@')[0],
-              ...(isPrivileged ? { email: identifier } : {}),
-              avatarUrl: '',
-              bio: '',
-              socialLinks: {},
-              followersCount: 0,
-              followingCount: 0,
-              postsCount: userMedia.length,
-              totalUploads: userMedia.length,
-              totalLikesReceived: 0,
-              totalCommentsReceived: 0,
-              totalSharesReceived: 0,
-              totalSavesReceived: 0
-            },
-            uploadedMedia: userMedia,
-            likedMediaIds: [],
-            followers: [],
-            following: [],
-            recentChatsCount: 0
-          }
-        });
+    if (isPrivileged) {
+      const profile = db.getUserSyncedProfile(targetUserId);
+      if (!foundUser && profile.uploadedMedia.length === 0 && profile.followers.length === 0 && profile.following.length === 0) {
+        return res.status(404).json({ success: false, error: 'User not found on Masti Bash Cloud' });
       }
-      return res.status(404).json({ success: false, error: 'User not found on Masti Bash Cloud' });
-    }
-
-    if (!isPrivileged) {
-      const { apiKey: _ak, email: _em, ...safeUser } = (profile.user || {}) as any;
-      const safeLikedIds = (profile.likedMediaIds || []).filter((id: string) => {
-        const m = db.getMediaById(id);
-        return !m || canAccessMedia(m, req.user);
-      });
       return res.json({
         success: true,
-        data: {
-          syncedAt: profile.syncedAt,
-          user: safeUser,
-          uploadedMedia: (profile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-          likedMediaIds: safeLikedIds,
-          followers: profile.followers,
-          following: profile.following,
-          recentChatsCount: 0
-        }
+        data: profile
       });
+    }
+
+    const publicSummary = db.getPublicCreatorSummary(identifier);
+    if (!publicSummary) {
+      return res.status(404).json({ success: false, error: 'User not found on Masti Bash Cloud' });
     }
 
     return res.json({
       success: true,
-      data: profile
+      data: {
+        syncedAt: new Date().toISOString(),
+        user: publicSummary.user,
+        uploadedMedia: publicSummary.uploadedMedia,
+      }
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message || 'Failed to get user profile' });
   }
 });
 
-// Alias for /user/:identifier/synced-profile for SDK and Replit prompt
-router.get(['/user/:identifier/synced-profile', '/users/:identifier/synced-profile'], optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// Full synced-profile endpoint (strictly Admin or account Owner)
+router.get(['/:identifier/synced', '/user/:identifier/synced-profile', '/users/:identifier/synced-profile'], authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
     const foundUser = db.findUserByIdentifier(identifier);
@@ -270,28 +230,15 @@ router.get(['/user/:identifier/synced-profile', '/users/:identifier/synced-profi
         req.user.email?.toLowerCase() === identifier.toLowerCase())
     );
 
-    const rawProfile = db.getUserSyncedProfile(targetUserId);
-    let user = rawProfile.user;
-    let profile: any = rawProfile;
     if (!isPrivileged) {
-      const { apiKey: _ak, email: _em, ...safeUser } = (rawProfile.user || {}) as any;
-      const safeLikedIds = (rawProfile.likedMediaIds || []).filter((id: string) => {
-        const m = db.getMediaById(id);
-        return !m || canAccessMedia(m, req.user);
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: Synced account profile can only be read by the account owner or an admin.'
       });
-      user = safeUser;
-      profile = {
-        syncedAt: rawProfile.syncedAt,
-        user: safeUser,
-        uploadedMedia: (rawProfile.uploadedMedia || []).filter((m: any) => m.visibility !== 'private'),
-        likedMediaIds: safeLikedIds,
-        followers: rawProfile.followers,
-        following: rawProfile.following,
-        unreadNotificationsCount: 0,
-        unreadChatsCount: 0,
-        recentChatsCount: 0
-      };
     }
+
+    const profile = db.getUserSyncedProfile(targetUserId);
+    const user = profile.user;
 
     const isVerified = Boolean(user?.isVerified);
     const followersCount = user?.followersCount || 0;
@@ -302,8 +249,8 @@ router.get(['/user/:identifier/synced-profile', '/users/:identifier/synced-profi
     const totalShares = user?.totalSharesReceived || 0;
     const totalSaves = user?.totalSavesReceived || 0;
     const totalViews = user?.totalViewsReceived || 0;
-    const unreadNotificationsCount = isPrivileged ? (profile.unreadNotificationsCount || 0) : 0;
-    const unreadChatsCount = isPrivileged ? (profile.unreadChatsCount || 0) : 0;
+    const unreadNotificationsCount = profile.unreadNotificationsCount || 0;
+    const unreadChatsCount = profile.unreadChatsCount || 0;
     const bio = user?.bio || '';
     const avatarUrl = user?.avatarUrl || '';
     const socialLinks = user?.socialLinks || {};
@@ -350,24 +297,27 @@ router.get(['/user/:identifier/synced-profile', '/users/:identifier/synced-profi
 });
 
 // Get user specific files and folders (Secured: Only Admin or Owner of those files can view them)
-router.get('/user/:identifier/files', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/user/:identifier/files', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { identifier } = req.params;
+    const matched = db.findUserByIdentifier(identifier);
     const isGlobal = req.user?.role === 'admin';
-    const isSelf = req.user && (req.user.id === identifier || req.user.email?.toLowerCase() === identifier.toLowerCase());
+    const isSelf = Boolean(
+      req.user &&
+      (req.user.id === identifier ||
+        (matched && req.user.id === matched.id) ||
+        req.user.email?.toLowerCase() === identifier.toLowerCase())
+    );
 
     if (!isGlobal && !isSelf) {
-      return res.json({
-        success: true,
-        user: null,
-        folderName: 'Private',
-        count: 0,
-        data: []
+      return res.status(403).json({
+        success: false,
+        error: 'Access denied: You can only view your own files.'
       });
     }
 
     const media = db.getAllMedia({ userEmail: identifier });
-    const user = db.findUserByEmail(identifier) || db.findUserById(identifier);
+    const user = matched || db.findUserByEmail(identifier) || db.findUserById(identifier);
     const folderName = user?.name || identifier.split('@')[0];
 
     return res.json({
@@ -388,16 +338,13 @@ router.get('/user/:identifier/files', optionalAuth, (req: AuthenticatedRequest, 
 
 // ---------------- PUBLIC DIRECTORY & STATS ---------------- //
 
-// Get all active Masti creators and network users (Secured: Admin gets all, other users see themselves, logged out sees empty)
-router.get('/creators', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// Get creator records (Secured: Admin gets all, authenticated user sees only self)
+router.get('/creators', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const isGlobal = req.user?.role === 'admin';
-    let creators = [];
-    if (isGlobal) {
-      creators = db.getPublicCreators();
-    } else if (req.user) {
-      creators = db.getPublicCreators().filter(c => c.id === req.user!.id || c.email === req.user!.email);
-    }
+    const creators = isGlobal
+      ? db.getPublicCreators()
+      : db.getPublicCreators().filter(c => c.id === req.user!.id || c.email === req.user!.email);
 
     return res.json({
       success: true,
@@ -410,23 +357,8 @@ router.get('/creators', optionalAuth, (req: AuthenticatedRequest, res: Response)
 });
 
 // Get global social statistics (Secured: Requires Admin role)
-router.get('/stats', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/stats', authenticate, requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   try {
-    const isGlobal = req.user?.role === 'admin';
-    if (!isGlobal) {
-      // Return empty stats for non-admins
-      return res.json({
-        success: true,
-        data: {
-          totalUsers: 0,
-          totalMedia: 0,
-          totalViews: 0,
-          totalLikes: 0,
-          totalComments: 0,
-          totalFollows: 0
-        }
-      });
-    }
     const stats = db.getSocialStats();
     return res.json({
       success: true,
@@ -491,14 +423,21 @@ router.get(['/like/:mediaId', '/likes/:mediaId'], optionalAuth, (req: Authentica
   }
 });
 
-// Get Media IDs liked by a user
-router.get('/likes/user/:userId', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// Get Media IDs liked by a user (Protected: Owner or Admin only)
+router.get('/likes/user/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const { userId } = req.params;
     const resolvedId = resolveCanonicalUserId(userId);
-    const isSelfOrAdmin = Boolean(req.user && (req.user.role === 'admin' || req.user.id === resolvedId));
+    const isSelfOrAdmin = Boolean(
+      req.user &&
+      (req.user.role === 'admin' ||
+        req.user.id === resolvedId ||
+        req.user.email?.toLowerCase() === userId.toLowerCase())
+    );
+    if (!isSelfOrAdmin) {
+      return res.status(403).json({ success: false, error: 'Access denied: You can only view your own likes.' });
+    }
     const likedMediaIds = db.getUserLikedMediaIds(resolvedId).filter((id: string) => {
-      if (isSelfOrAdmin) return true;
       const m = db.getMediaById(id);
       return !m || canAccessMedia(m, req.user);
     });
@@ -646,11 +585,14 @@ router.get(['/bookmarks/:email', '/saves/:email'], authenticate, (req: Authentic
       const creatorName = creator?.name || item.userName || 'Masti Creator';
       const creatorAvatar = (creator as any)?.avatarUrl || item.userAvatar || '';
       const isPrivate = item.visibility === 'private';
+      const tokenVer = Math.max(1, Number((item as any).tokenVersion) || 1);
+      const isItemOwnerOrAdmin = req.user!.role === 'admin' || item.userId === req.user!.id;
+      const { userEmail: _ue, ...safeItem } = item as any;
 
       return {
-        ...item,
-        videoUrl: signSocialMediaUrl(item.fileUrl, isPrivate, baseUrl),
-        thumbnailUrl: signSocialMediaUrl(item.posterUrl || item.fileUrl, isPrivate, baseUrl),
+        ...(isItemOwnerOrAdmin ? item : safeItem),
+        videoUrl: signSocialMediaUrl(item.fileUrl, isPrivate, baseUrl, tokenVer, item.id),
+        thumbnailUrl: signSocialMediaUrl(item.posterUrl || item.fileUrl, isPrivate, baseUrl, tokenVer, item.id),
         qualities,
         qualityUrls,
         profile: {
@@ -768,12 +710,23 @@ router.post('/follow/:targetUserId?', authenticate, (req: AuthenticatedRequest, 
   }
 });
 
-// Get followers of a user (deduplicated & enriched with live user details)
-router.get('/followers/:userId', (req: Request, res: Response) => {
+// Get followers of a user (Protected: Owner or Admin only; reads follow graph directly without loading private profile)
+router.get('/followers/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = resolveCanonicalUserId(req.params.userId);
-    const synced = db.getUserSyncedProfile(userId);
-    const followers = (synced.followers || []).map((f: any) => {
+    const targetUser = db.findUserByIdentifier(userId);
+    const isSelfOrAdmin = Boolean(
+      req.user &&
+      (req.user.role === 'admin' ||
+        req.user.id === userId ||
+        (targetUser?.email && req.user.email?.toLowerCase() === targetUser.email.toLowerCase()) ||
+        req.user.email?.toLowerCase() === req.params.userId.toLowerCase())
+    );
+    if (!isSelfOrAdmin) {
+      return res.status(403).json({ success: false, error: 'Access denied: Followers list is private.' });
+    }
+    const followStats = db.computeUserFollowCounts(targetUser, userId);
+    const followers = (followStats.followers || []).map((f: any) => {
       const u = db.findUserByIdentifier(f.followerId);
       const avatarUrl = (u as any)?.avatarUrl || '';
       const followerName = u?.name || f.followerName || 'Masti Creator';
@@ -791,7 +744,7 @@ router.get('/followers/:userId', (req: Request, res: Response) => {
     return res.json({
       success: true,
       userId,
-      followersCount: synced.user.followersCount,
+      followersCount: followStats.followersCount,
       data: followers
     });
   } catch (err: any) {
@@ -799,12 +752,23 @@ router.get('/followers/:userId', (req: Request, res: Response) => {
   }
 });
 
-// Get users followed by a user (deduplicated & enriched with live user details)
-router.get('/following/:userId', (req: Request, res: Response) => {
+// Get users followed by a user (Protected: Owner or Admin only; reads follow graph directly without loading private profile)
+router.get('/following/:userId', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = resolveCanonicalUserId(req.params.userId);
-    const synced = db.getUserSyncedProfile(userId);
-    const following = (synced.following || []).map((f: any) => {
+    const targetUser = db.findUserByIdentifier(userId);
+    const isSelfOrAdmin = Boolean(
+      req.user &&
+      (req.user.role === 'admin' ||
+        req.user.id === userId ||
+        (targetUser?.email && req.user.email?.toLowerCase() === targetUser.email.toLowerCase()) ||
+        req.user.email?.toLowerCase() === req.params.userId.toLowerCase())
+    );
+    if (!isSelfOrAdmin) {
+      return res.status(403).json({ success: false, error: 'Access denied: Following list is private.' });
+    }
+    const followStats = db.computeUserFollowCounts(targetUser, userId);
+    const following = (followStats.following || []).map((f: any) => {
       const u = db.findUserByIdentifier(f.followingId);
       const avatarUrl = (u as any)?.avatarUrl || '';
       const followingName = u?.name || f.followingName || 'Masti Creator';
@@ -822,7 +786,7 @@ router.get('/following/:userId', (req: Request, res: Response) => {
     return res.json({
       success: true,
       userId,
-      followingCount: synced.user.followingCount,
+      followingCount: followStats.followingCount,
       data: following
     });
   } catch (err: any) {
@@ -1044,45 +1008,46 @@ router.post('/notifications/create', authenticate, (req: AuthenticatedRequest, r
 
 // ---------------- MONETIZATION & CREATOR WALLET ENDPOINTS ---------------- //
 
-// Get creator monetization status & wallet balance (config is public; user wallets require Admin or Owner)
-router.get(['/monetization/:identifier', '/monetization/stats/:identifier'], optionalAuth, (req: AuthenticatedRequest, res: Response) => {
+// Public AdMob config route for monetization engine
+router.get(['/monetization/config', '/monetization/stats/config'], (_req: Request, res: Response) => {
   try {
-    const { identifier } = req.params;
-
-    if (identifier === 'config') {
-      const admob = db.getAdMobConfig();
-      if (!admob || !admob.appId) {
-        return res.status(404).json({
-          success: false,
-          error: 'Google AdMob settings are missing. Please configure them in the admin panel.'
-        });
-      }
-      return res.json({
-        success: true,
-        data: {
-          userId: 'config',
-          monetizationStatus: 'eligible',
-          isEnabled: admob.isMonetizationEnabled !== undefined ? Boolean(admob.isMonetizationEnabled) : true,
-          ads: {
-            globalAdsEnabled: Boolean(admob.isAdMobEnabled),
-            testAdsEnabled: Boolean(admob.testMode),
-            appId: admob.appId,
-            bannerAdUnitId: admob.bannerAdUnitId,
-            interstitialAdUnitId: admob.interstitialAdUnitId,
-            rewardedAdUnitId: admob.rewardedAdUnitId,
-            nativeAdUnitId: admob.nativeAdUnitId,
-            appOpenAdUnitId: admob.appOpenAdUnitId || '',
-            customAdUnits: admob.customAdUnits || [],
-            adFrequency: admob.adFrequency || 4,
-            reelsAdFrequency: admob.adFrequency || 4
-          }
-        }
+    const admob = db.getAdMobConfig();
+    if (!admob || !admob.appId) {
+      return res.status(404).json({
+        success: false,
+        error: 'Google AdMob settings are missing. Please configure them in the admin panel.'
       });
     }
+    return res.json({
+      success: true,
+      data: {
+        userId: 'config',
+        monetizationStatus: 'eligible',
+        isEnabled: admob.isMonetizationEnabled !== undefined ? Boolean(admob.isMonetizationEnabled) : true,
+        ads: {
+          globalAdsEnabled: Boolean(admob.isAdMobEnabled),
+          testAdsEnabled: Boolean(admob.testMode),
+          appId: admob.appId,
+          bannerAdUnitId: admob.bannerAdUnitId,
+          interstitialAdUnitId: admob.interstitialAdUnitId,
+          rewardedAdUnitId: admob.rewardedAdUnitId,
+          nativeAdUnitId: admob.nativeAdUnitId,
+          appOpenAdUnitId: admob.appOpenAdUnitId || '',
+          customAdUnits: admob.customAdUnits || [],
+          adFrequency: admob.adFrequency || 4,
+          reelsAdFrequency: admob.adFrequency || 4
+        }
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to get monetization config' });
+  }
+});
 
-    if (!req.user) {
-      return res.status(401).json({ success: false, error: 'Authentication required to view wallet and monetization details.' });
-    }
+// Get creator monetization status & wallet balance (Protected: Admin or Account Owner)
+router.get(['/monetization/:identifier', '/monetization/stats/:identifier'], authenticate, (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { identifier } = req.params;
 
     const targetId = resolveCanonicalUserId(identifier);
     const isOwner =

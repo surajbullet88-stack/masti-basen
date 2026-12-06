@@ -111,7 +111,11 @@ router.get('/:id/:quality/segment/:filename', optionalAuth, (req: AuthenticatedR
   }
 
   const encodedKey = storedKey.split('/').map(encodeURIComponent).join('/');
-  const redirectTarget = signUploadUrlPath(`/uploads/${encodedKey}`, item.visibility === 'private');
+  const tokenVersion = Math.max(1, Number((item as any).tokenVersion) || 1);
+  const redirectTarget = signUploadUrlPath(`/uploads/${encodedKey}`, item.visibility === 'private', 3600, tokenVersion, item.id);
+  if (!redirectTarget.startsWith('/uploads/') || redirectTarget.startsWith('//') || redirectTarget.startsWith('/\\')) {
+    return res.status(400).json({ success: false, error: 'Blocked unsafe segment redirect' });
+  }
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', item.visibility === 'private' ? 'private, no-store' : 'public, max-age=3600');
   return res.redirect(redirectTarget);

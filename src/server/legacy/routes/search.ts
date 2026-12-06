@@ -1,16 +1,12 @@
 // @ts-nocheck
 import { Router, Request, Response } from '../shims/express';
 import { db } from '../db';
-import { optionalAuth, AuthenticatedRequest } from '../middleware/auth';
+import { optionalAuth, AuthenticatedRequest, getTrustedBaseUrl } from '../middleware/auth';
 import { buildQualityOptions } from '../services/videoQuality';
 
 const router = Router();
 
-const getBaseUrl = (req: any) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  return host ? `${proto}://${host}` : '';
-};
+const getBaseUrl = (req: any) => getTrustedBaseUrl(req);
 
 // GET /api/v1/search?query=text&type=videos|users|hashtags
 router.get('/', optionalAuth, (req: AuthenticatedRequest, res: Response) => {

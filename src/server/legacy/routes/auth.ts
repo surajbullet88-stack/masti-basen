@@ -3,7 +3,7 @@ import { Router, Response } from '../shims/express';
 import bcrypt from 'bcryptjs';
 import jwt from '../shims/jsonwebtoken';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, getJwtSecret } from '../middleware/auth';
+import { AuthenticatedRequest, authenticate, optionalAuth, getJwtSecret, getTrustedBaseUrl } from '../middleware/auth';
 import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
@@ -605,9 +605,7 @@ router.get('/quick-key', authenticate, (req: AuthenticatedRequest, res: Response
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
   const apiKey = req.user.apiKey || '';
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const baseUrl = host ? `${proto}://${host}` : '';
+  const baseUrl = getTrustedBaseUrl(req);
 
   return res.json({
     success: true,
