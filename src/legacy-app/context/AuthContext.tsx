@@ -458,7 +458,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return {
             success: false,
             code,
-            error: data.error || 'Could not create account.'
+            error: data.error || data.message || 'Could not create account.'
           };
         } catch (fallbackErr: any) {
           return {
