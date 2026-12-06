@@ -46,6 +46,7 @@ export interface User {
   email: string;
   phoneNumber?: string;
   authProvider?: 'email' | 'google' | 'phone' | 'firebase';
+  emailVerified?: boolean;
   avatarUrl?: string;
   bio?: string;
   socialLinks?: UserSocialLinks;
