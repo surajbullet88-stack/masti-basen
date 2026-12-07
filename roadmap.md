@@ -1,4 +1,7 @@
 # Tasks
+- [ ] Re-run quick and deep security scans, fix all active findings, and keep Firebase as the login provider.
+- [ ] Restore reward credits for server-verified views at the configured rate; keep payout requests manual and admin-paid.
+- [ ] Check and improve video playback startup and smoothness without changing saved quality variants.
 - [x] Fix the seven selected security findings covering media-file deletion, reward-view validation, sign-out revocation, and account privacy; focused regression tests pass.
 - [x] Fix 14 selected security findings across recovery, request authorization, private media, payout administration, table access, and upload validation; tests and database grants verified.
 - [x] Protect challenge rewards from client-reported watch durations while keeping view counts visible and payouts manual; focused security tests passed.
