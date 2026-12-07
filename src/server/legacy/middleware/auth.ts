@@ -280,6 +280,7 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
 
   // 4. Cryptographically verify Firebase ID Token via RS256 + Google JWKs for companion apps.
   try {
+    if (db.isInternalSessionTokenRevoked(tokenOrKey)) return undefined;
     const payload = await verifyFirebaseIdToken(tokenOrKey);
     const firebaseUid = (payload.user_id || payload.sub) as string | undefined;
     if (firebaseUid) {

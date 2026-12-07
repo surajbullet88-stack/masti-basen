@@ -127,7 +127,14 @@ router.post('/logout', authenticate, (req: AuthenticatedRequest, res: Response) 
       const decoded = jwt.verify(bearer, getJwtSecret()) as { exp?: number };
       db.revokeInternalSessionToken(bearer, Number(decoded.exp) * 1000);
     } catch {
-      // External identity-provider tokens are signed and revoked by their provider.
+      // Firebase ID tokens: revoke locally until they expire (max 1 hour).
+      try {
+        const payload = JSON.parse(Buffer.from(bearer.split('.')[1] || '', 'base64url').toString('utf8')) as { exp?: number };
+        const expMs = Number(payload?.exp) * 1000;
+        db.revokeInternalSessionToken(bearer, Number.isFinite(expMs) && expMs > 0 ? expMs : Date.now() + 60 * 60 * 1000);
+      } catch {
+        db.revokeInternalSessionToken(bearer, Date.now() + 60 * 60 * 1000);
+      }
     }
   }
   return res.json({ success: true, message: 'Signed out successfully.' });
