@@ -251,7 +251,8 @@ export const ConnectHub: React.FC = () => {
 - Bind item.profile (id, name, username, avatarUrl, isVerified, followersCount) & item.social (views, likes, comments, shares, saves, isLiked, isFollowingCreator, isBookmarked).
 
 3. VIEWS, WATCH TELEMETRY, SOCIAL & SEARCH:
-- Authenticated view count: POST ${currentBaseUrl}/api/v1/social/view (Bearer user token) { mediaId, durationSec } -> server uses the signed-in user and blocks repeat earnings for the same video within 24 hours
+- Authenticated view count: POST ${currentBaseUrl}/api/v1/social/view (Bearer user token) { mediaId } -> increments view totals only; client-reported duration never qualifies rewards
+- Challenge watch qualification: POST ${currentBaseUrl}/api/v1/social/view/start { mediaId } when playback starts, then POST ${currentBaseUrl}/api/v1/social/view/complete { mediaId, watchSessionId } on pause/end; the server checks elapsed time and the existing 24-hour duplicate limit
 - Watch Telemetry (personalizes feed): POST ${currentBaseUrl}/api/v1/social/watch { mediaId, viewerId, watchTimeSec, durationSec, completionRate, replayed, skipped } (skipped: true if <2s)
 - Like: POST ${currentBaseUrl}/api/v1/social/like { mediaId, userId, userName }
 - Comments: GET ${currentBaseUrl}/api/v1/social/comments/:mediaId | POST ${currentBaseUrl}/api/v1/social/comment { mediaId, userId, userName, userAvatar, comment }
@@ -271,7 +272,7 @@ export const ConnectHub: React.FC = () => {
 - Creator Wallet & Exact Reel Pay Rate (auth required): GET ${currentBaseUrl}/api/v1/social/monetization/:emailOrId
   -> Shows isEnabled, monetizationStatus, walletBalance (₹), totalEarnings (₹), rewardViewsTarget, rewardAmount, perViewEarning, totalViews, monetizedViews, bankDetails, payouts, walletTransactions.
 - Save Payout/KYC Setup (UPI/PhonePe/Bank/PAN): POST/PUT ${currentBaseUrl}/api/videos/social/monetization/payout-setup { method, originalName, accountHolderName, upiId, phonepeUpiId, bankName, accountNumber, ifsc, panNumber, mobileNumber, gmailAddress, country, state, district, post, zipCode }
-- Withdraw Request: POST ${currentBaseUrl}/api/v1/social/monetization/payout { userId, amount, method: "upi"|"phonepe"|"bank_transfer", accountInfo }
+- Withdraw Request: POST ${currentBaseUrl}/api/v1/social/monetization/payout { userId, amount, method: "upi"|"phonepe"|"bank_transfer", accountInfo } -> queues a request for manual payment
 - NEVER calculate or edit walletBalance on client; server handles all earnings & payouts.
 
 6. CREATOR CHALLENGES & EXTRA BONUS SYSTEM:

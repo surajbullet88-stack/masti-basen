@@ -20,5 +20,5 @@
 - Treat `public.app_state` as server-only; grant access only to `service_role` because its snapshot contains private account and payout records.
 - Authenticate protected legacy API paths before hydrating `app_state`; keep anonymous access limited to explicit, sanitized public routes.
 - Keep storage signing tokens server-side and proxy byte-range responses through visibility-checked `/uploads` delivery.
-- Do not credit creator earnings from video-view callbacks; keep credits behind authenticated admin actions.
+- Do not trust client-reported watch time for creator rewards; qualify playback only through server-timed watch sessions.
 - Validate HLS segment signatures before saving uploaded segments; extension-based MIME selection is not sufficient.

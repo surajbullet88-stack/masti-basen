@@ -150,6 +150,27 @@ function createVerifiedViewer(idSuffix: string) {
   return user;
 }
 
+function recordQualifiedView(mediaId: string, viewerId: string) {
+  return db.recordMediaView(mediaId, viewerId, { watchTimeSec: 5, skipped: false }, 5);
+}
+
+async function completeServerTimedView(mediaId: string, viewerId: string, token: string, claimedWatchTimeSec = 5) {
+  const headers = { authorization: `Bearer ${token}` };
+  const started = await invoke('POST', '/api/v1/social/view/start', { headers, body: { mediaId } });
+  const watchSessionId = started.body?.watchSessionId;
+  if (!watchSessionId) return started;
+  const snapshot = db.__snapshot();
+  const session = [...(snapshot.verified_watch_sessions || [])]
+    .reverse()
+    .find((entry: any) => entry.mediaId === mediaId && entry.viewerId === viewerId);
+  if (session) session.startedAt = Date.now() - 3_000;
+  db.__hydrate(snapshot);
+  return invoke('POST', '/api/v1/social/view/complete', {
+    headers,
+    body: { mediaId, watchSessionId, watchTimeSec: claimedWatchTimeSec },
+  });
+}
+
 describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
   it('blocks non-admin callers from creating, editing, pausing, or cancelling challenges', async () => {
     await withIsolatedDb(async () => {
@@ -234,7 +255,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         isOriginal: false,
       });
       for (let i = 0; i < 10; i++) {
-        db.recordMediaView(nonOriginal.id, createVerifiedViewer(`nonorig_${i}`).id, { watchTimeSec: 5, skipped: false });
+        recordQualifiedView(nonOriginal.id, createVerifiedViewer(`nonorig_${i}`).id);
       }
 
       // 2 Original videos uploaded inside active window
@@ -269,10 +290,10 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
 
       // Give vid1 = 7 views, vid2 = 2 views (Total = 9 >= 8, BUT vid2 < 3 viewsPerVideoTarget!)
       for (let i = 0; i < 7; i++) {
-        db.recordMediaView(vid1.id, createVerifiedViewer(`v1_${i}`).id, { watchTimeSec: 5, skipped: false });
+        recordQualifiedView(vid1.id, createVerifiedViewer(`v1_${i}`).id);
       }
       for (let i = 0; i < 2; i++) {
-        db.recordMediaView(vid2.id, createVerifiedViewer(`v2_${i}`).id, { watchTimeSec: 5, skipped: false });
+        recordQualifiedView(vid2.id, createVerifiedViewer(`v2_${i}`).id);
       }
 
       const midStatus = await invoke('GET', '/api/v1/challenges/my', {
@@ -293,10 +314,10 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(crossUser.status).toBe(403);
 
       // 3rd view on vid2 satisfies BOTH per-video target (>=3) and total target (>=8) -> auto credits ₹250!
-      db.recordMediaView(vid2.id, createVerifiedViewer('v2_3').id, { watchTimeSec: 5, skipped: false });
+      recordQualifiedView(vid2.id, createVerifiedViewer('v2_3').id);
 
       // Further views + manual verify MUST NOT double-credit!
-      db.recordMediaView(vid2.id, createVerifiedViewer('v2_4').id, { watchTimeSec: 5, skipped: false });
+      recordQualifiedView(vid2.id, createVerifiedViewer('v2_4').id);
       const dupVerify = await invoke('POST', `/api/v1/challenges/${challengeId}/verify`, {
         headers: { authorization: `Bearer ${creatorBearer(CREATOR_A_ID, CREATOR_A_EMAIL)}` },
       });
@@ -371,8 +392,8 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         folder: 'Creator_A',
         isOriginal: true,
       });
-      db.recordMediaView(freshVid.id, createVerifiedViewer('u1').id, { watchTimeSec: 5, skipped: false });
-      db.recordMediaView(freshVid.id, createVerifiedViewer('u2').id, { watchTimeSec: 5, skipped: false });
+      recordQualifiedView(freshVid.id, createVerifiedViewer('u1').id);
+      recordQualifiedView(freshVid.id, createVerifiedViewer('u2').id);
 
       expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(100);
 
@@ -434,9 +455,9 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         folder: 'Creator_B',
         isOriginal: true,
       });
-      db.recordMediaView(vidB.id, createVerifiedViewer('vb_1').id, { watchTimeSec: 5, skipped: false });
-      db.recordMediaView(vidB.id, createVerifiedViewer('vb_2').id, { watchTimeSec: 5, skipped: false });
-      db.recordMediaView(vidB.id, createVerifiedViewer('vb_3').id, { watchTimeSec: 5, skipped: false });
+      recordQualifiedView(vidB.id, createVerifiedViewer('vb_1').id);
+      recordQualifiedView(vidB.id, createVerifiedViewer('vb_2').id);
+      recordQualifiedView(vidB.id, createVerifiedViewer('vb_3').id);
       expect(db.getMonetizationData(CREATOR_B_ID).walletBalance).toBe(50);
 
       // Even direct /verify must reject non-monetized user
@@ -634,17 +655,43 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
         body: { mediaId: vidA.id, skipped: true, watchTimeSec: 1.1 },
       });
 
-      // Valid view #1 by Creator B
+      // Client-supplied duration cannot qualify; a server-timed session must pass the two-second minimum.
+      const shortWatchStart = await invoke('POST', '/api/v1/social/view/start', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id },
+      });
+      const shortWatchSessionId = shortWatchStart.body?.watchSessionId;
+      expect(shortWatchSessionId).toBeTruthy();
+      const tooSoonCompletion = await invoke('POST', '/api/v1/social/view/complete', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, watchSessionId: shortWatchSessionId, watchTimeSec: 99999 },
+      });
+      expect(tooSoonCompletion.status).toBe(202);
+      expect(db.__snapshot().challenge_view_events).toHaveLength(0);
+      const snapshotForElapsedTime = db.__snapshot();
+      const activeWatchSession = [...(snapshotForElapsedTime.verified_watch_sessions || [])]
+        .reverse()
+        .find((entry: any) => entry.mediaId === vidA.id && entry.viewerId === CREATOR_B_ID);
+      if (activeWatchSession) activeWatchSession.startedAt = Date.now() - 3_000;
+      db.__hydrate(snapshotForElapsedTime);
+      const verifiedCompletion = await invoke('POST', '/api/v1/social/view/complete', {
+        headers: { authorization: `Bearer ${tokenB}` },
+        body: { mediaId: vidA.id, watchSessionId: shortWatchSessionId, watchTimeSec: 0 },
+      });
+      expect(verifiedCompletion.body.counted).toBe(true);
+
+      // A repeated client-only claim by Creator B cannot add another challenge view.
       await invoke('POST', '/api/videos/view', {
         headers: { authorization: `Bearer ${tokenB}` },
-        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 5 },
+        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 500 },
       });
+      expect(db.__snapshot().challenge_view_events).toHaveLength(1);
+
+      // Duplicate verified view by Creator B within 24 hours is deduplicated.
+      await completeServerTimedView(vidA.id, CREATOR_B_ID, tokenB);
 
       // Duplicate view by same Creator B within 24 hours -> deduplicated (still only 1 valid challenge view)
-      await invoke('POST', '/api/social/view', {
-        headers: { authorization: `Bearer ${tokenB}` },
-        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 6 },
-      });
+      await completeServerTimedView(vidA.id, CREATOR_B_ID, tokenB, 9999);
 
       const midProgress = await invoke('GET', '/api/v1/challenges/my', {
         headers: { authorization: `Bearer ${tokenA}` },
@@ -663,10 +710,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       }
       db.__hydrate(snap);
 
-      await invoke('POST', '/api/videos/view', {
-        headers: { authorization: `Bearer ${tokenB}` },
-        body: { mediaId: vidA.id, skipped: false, watchTimeSec: 4 },
-      });
+      await completeServerTimedView(vidA.id, CREATOR_B_ID, tokenB);
 
       const finalProgress = await invoke('GET', '/api/v1/challenges/my', {
         headers: { authorization: `Bearer ${tokenA}` },
@@ -760,11 +804,13 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       expect(db.__snapshot().challenge_view_events).toHaveLength(0);
       expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(100);
 
-      // 5. Email-verified viewer + phone-verified viewer with watchTimeSec >= 2 count cleanly and credit bonus
+      // Client-reported watch time alone must not qualify a reward.
       await invoke('POST', '/api/social/view', {
         headers: { authorization: `Bearer ${verifiedTokenB}` },
-        body: { mediaId: vidA.id, watchTimeSec: 3.5, skipped: false },
+        body: { mediaId: vidA.id, watchTimeSec: 9999, skipped: false },
       });
+      expect(db.__snapshot().challenge_view_events).toHaveLength(0);
+      await completeServerTimedView(vidA.id, CREATOR_B_ID, verifiedTokenB, 9999);
 
       const phoneVerified = db.createUser({
         name: 'Phone Viewer',
@@ -777,10 +823,7 @@ describe('Facebook-style Creator Challenge & Extra Bonus System', () => {
       phoneStored.firebaseUid = 'fb_phone_viewer_1';
       phoneStored.authProvider = 'phone';
       const phoneToken = creatorBearer(phoneVerified.id, phoneVerified.email);
-      await invoke('POST', '/api/social/view', {
-        headers: { authorization: `Bearer ${phoneToken}` },
-        body: { mediaId: vidA.id, watchTimeSec: 4, skipped: false },
-      });
+      await completeServerTimedView(vidA.id, phoneVerified.id, phoneToken, 9999);
 
       expect(db.__snapshot().challenge_view_events).toHaveLength(2);
       expect(db.getMonetizationData(CREATOR_A_ID).walletBalance).toBe(350);

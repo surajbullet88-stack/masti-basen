@@ -1296,6 +1296,35 @@ router.post('/monetization/payout', authenticate, (req: AuthenticatedRequest, re
 });
 
 // Record video view & monetize (+ optional watch duration/completion/skip telemetry)
+router.post('/view/start', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const mediaId = String(req.body?.mediaId || req.body?.videoId || '').trim();
+  if (!mediaId) return res.status(400).json({ success: false, error: 'mediaId is required' });
+  if (!req.user) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const media = db.getMediaById(mediaId);
+  if (!media) return res.status(404).json({ success: false, error: 'Media item not found' });
+  if (!canAccessMedia(media, req.user)) {
+    return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+  }
+  const watchSessionId = db.startVerifiedWatchSession(mediaId, req.user.id);
+  return res.json({ success: true, watchSessionId });
+});
+
+router.post('/view/complete', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const mediaId = String(req.body?.mediaId || req.body?.videoId || '').trim();
+  const watchSessionId = typeof req.body?.watchSessionId === 'string' ? req.body.watchSessionId : '';
+  if (!mediaId || !req.user) return res.status(400).json({ success: false, error: 'A valid watch session is required.' });
+  const media = db.getMediaById(mediaId);
+  if (!media) return res.status(404).json({ success: false, error: 'Media item not found' });
+  if (!canAccessMedia(media, req.user)) {
+    return res.status(403).json({ success: false, error: 'Access denied: Private media item' });
+  }
+  const result = db.completeVerifiedWatchSession(mediaId, req.user.id, watchSessionId);
+  return res.status(result.reason === 'too_soon' ? 202 : 200).json({
+    success: true,
+    counted: result.counted,
+  });
+});
+
 router.post('/view', authenticate, (req: AuthenticatedRequest, res: Response) => {
   try {
     const mediaId = req.body.mediaId || req.body.videoId || req.query.mediaId || req.query.videoId;

@@ -486,6 +486,48 @@ describe('Full Security Hardening Verification Suite', () => {
     });
   });
 
+  it('revokes an internal session token when the user signs out', async () => {
+    await withIsolatedDb(async () => {
+      const token = signUserToken({ id: USER_A_ID, email: USER_A_EMAIL, role: 'user' });
+      const headers = { Authorization: `Bearer ${token}` };
+      const beforeLogout = await callApp('GET', '/api/auth/me', headers);
+      expect(beforeLogout.status).toBe(200);
+
+      const logout = await callApp('POST', '/api/auth/logout', headers);
+      expect(logout.status).toBe(200);
+      expect(logout.body.success).toBe(true);
+      expect(db.isInternalSessionTokenRevoked(token)).toBe(true);
+
+      const afterLogout = await callApp('GET', '/api/auth/me', headers);
+      expect(afterLogout.status).toBe(401);
+    });
+  });
+
+  it('deletes only media-owned files, never caller-selected poster or soundtrack files', async () => {
+    await withIsolatedDb(async () => {
+      db.consumeDeletedUploadKeys();
+      const updated = db.updateMediaFile('med_pub_a', {
+        posterUrl: '/uploads/priv_a_secret_test.mp4',
+        thumbnailUrl: '/uploads/priv_a_secret_test.mp4',
+        music: { title: 'Untrusted reference', url: '/uploads/priv_a_secret_test.mp4' },
+        qualityFiles: { '360p': 'qualities/med_pub_a_360p.mp4' },
+        hlsFiles: {
+          '360p': {
+            playlist: 'hls/med_pub_a/360p/index.m3u8',
+            segments: ['hls/med_pub_a/360p/seg_0000.ts'],
+          },
+        },
+      } as any);
+      expect(updated).toBeTruthy();
+      expect(db.deleteMediaFile('med_pub_a')).toBe(true);
+      const removedKeys = db.consumeDeletedUploadKeys();
+      expect(removedKeys).toContain('pub_a_dance_test.mp4');
+      expect(removedKeys).toContain('qualities/med_pub_a_360p.mp4');
+      expect(removedKeys).toContain('hls/med_pub_a/360p/index.m3u8');
+      expect(removedKeys).not.toContain('priv_a_secret_test.mp4');
+    });
+  });
+
   it('credits only another explicit creator and rejects unsupported advertising settings', async () => {
     await withIsolatedDb(async () => {
       const adminToken = signUserToken({ id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' });

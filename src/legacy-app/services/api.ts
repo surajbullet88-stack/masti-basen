@@ -830,6 +830,24 @@ export const api = {
     return parseSafeJson(res);
   },
 
+  startVerifiedWatchSession: async (mediaId: string) => {
+    const res = await apiFetch('/api/v1/social/view/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({ mediaId }),
+    });
+    return parseSafeJson(res);
+  },
+
+  completeVerifiedWatchSession: async (mediaId: string, watchSessionId: string) => {
+    const res = await apiFetch('/api/v1/social/view/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({ mediaId, watchSessionId }),
+    });
+    return parseSafeJson(res);
+  },
+
   recordWatchTelemetry: async (
     mediaId: string,
     viewerId?: string,

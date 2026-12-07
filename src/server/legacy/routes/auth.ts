@@ -119,6 +119,20 @@ router.post('/login', (req, res) => {
   }
 });
 
+router.post('/logout', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const authorization = String(req.headers.authorization || '');
+  const bearer = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+  if (bearer && req.authMethod === 'bearer') {
+    try {
+      const decoded = jwt.verify(bearer, getJwtSecret()) as { exp?: number };
+      db.revokeInternalSessionToken(bearer, Number(decoded.exp) * 1000);
+    } catch {
+      // External identity-provider tokens are signed and revoked by their provider.
+    }
+  }
+  return res.json({ success: true, message: 'Signed out successfully.' });
+});
+
 // Google Authentication Route (Requires verified Firebase ID Token — no passwordless email spoofing)
 router.post('/google', async (req, res) => {
   try {

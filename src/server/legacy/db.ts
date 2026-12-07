@@ -7,6 +7,7 @@ bcrypt.setRandomFallback((n: number) => {
   catch { return Array.from({ length: n }, () => Math.floor(Math.random() * 256)); }
 });
 import { v4 as uuidv4 } from 'uuid';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { User, MediaFile, ApiKey, Like, Save, Comment, Share, Follow, ChatMessage, Notification, SearchHistoryItem, ReportItem, SupportTicket, PayoutTransaction, TransactionHistoryEntry, MonetizationData, VideoFeedItem, AdMobConfig, WatchEvent, PayoutBankKycDetails, PayoutMethod, PanVerificationStatus, ChallengeStatus, ChallengeTargetMode, ChallengeVideoProgress, CreatorChallenge, CreatorChallengeProgress, ChallengeViewEvent, WalletTransaction } from '@/legacy-app/types';
 import { buildQualityOptions, buildAdaptiveStreamMeta } from './services/videoQuality';
 import {
@@ -79,8 +80,10 @@ interface DatabaseSchema {
   creator_challenges: CreatorChallenge[];
   creator_challenge_progress: CreatorChallengeProgress[];
   challenge_view_events: ChallengeViewEvent[];
+  verified_watch_sessions?: Array<{ tokenHash: string; mediaId: string; viewerId: string; startedAt: number; expiresAt: number }>;
   wallet_transactions: WalletTransaction[];
   revoked_api_keys?: string[];
+  revoked_internal_tokens?: Array<{ tokenHash: string; expiresAt: number }>;
   admob_config?: AdMobConfig;
 }
 
@@ -105,8 +108,10 @@ class Database {
     creator_challenges: [],
     creator_challenge_progress: [],
     challenge_view_events: [],
+    verified_watch_sessions: [],
     wallet_transactions: [],
     revoked_api_keys: [],
+    revoked_internal_tokens: [],
     admob_config: {
       appId: 'ca-app-pub-3940256099942544~3347511713',
       bannerAdUnitId: 'ca-app-pub-3940256099942544/6300978111',
@@ -190,7 +195,9 @@ class Database {
           creator_challenges: Array.isArray(parsed.creator_challenges) ? parsed.creator_challenges : [],
           creator_challenge_progress: Array.isArray(parsed.creator_challenge_progress) ? parsed.creator_challenge_progress : [],
           challenge_view_events: Array.isArray(parsed.challenge_view_events) ? parsed.challenge_view_events : [],
+          verified_watch_sessions: Array.isArray(parsed.verified_watch_sessions) ? parsed.verified_watch_sessions : [],
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
+          revoked_internal_tokens: Array.isArray(parsed.revoked_internal_tokens) ? parsed.revoked_internal_tokens : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
         this.isLoaded = true;
@@ -226,7 +233,9 @@ class Database {
           creator_challenges: Array.isArray(parsed.creator_challenges) ? parsed.creator_challenges : [],
           creator_challenge_progress: Array.isArray(parsed.creator_challenge_progress) ? parsed.creator_challenge_progress : [],
           challenge_view_events: Array.isArray(parsed.challenge_view_events) ? parsed.challenge_view_events : [],
+          verified_watch_sessions: Array.isArray(parsed.verified_watch_sessions) ? parsed.verified_watch_sessions : [],
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
+          revoked_internal_tokens: Array.isArray(parsed.revoked_internal_tokens) ? parsed.revoked_internal_tokens : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
         this.isLoaded = true;
@@ -264,6 +273,14 @@ class Database {
     }
     if (!Array.isArray(this.data.challenge_view_events)) {
       this.data.challenge_view_events = [];
+      changed = true;
+    }
+    if (!Array.isArray(this.data.verified_watch_sessions)) {
+      this.data.verified_watch_sessions = [];
+      changed = true;
+    }
+    if (!Array.isArray(this.data.revoked_internal_tokens)) {
+      this.data.revoked_internal_tokens = [];
       changed = true;
     }
     if (!Array.isArray(this.data.wallet_transactions)) {
@@ -2121,26 +2138,26 @@ class Database {
       const safe = normalizeStorageKey(raw);
       if (safe) keys.add(safe);
     };
-    const addFromUrl = (raw?: string) => {
-      if (!raw || typeof raw !== 'string') return;
+    const storedName = media.storedName && !String(media.storedName).startsWith('external_')
+      ? normalizeStorageKey(media.storedName)
+      : '';
+    const addOriginalUrlIfOwned = (raw?: string) => {
+      if (!storedName || !raw || typeof raw !== 'string') return;
       const idx = raw.indexOf('/uploads/');
       if (idx === -1) return;
       const tail = (raw.slice(idx + '/uploads/'.length).split('?')[0] ?? '').split('#')[0] ?? '';
       try {
-        addKey(decodeURIComponent(tail));
+        const candidate = normalizeStorageKey(decodeURIComponent(tail));
+        if (candidate === storedName) keys.add(candidate);
       } catch {
-        addKey(tail);
+        const candidate = normalizeStorageKey(tail);
+        if (candidate === storedName) keys.add(candidate);
       }
     };
 
-    if (media.storedName && !String(media.storedName).startsWith('external_')) {
-      addKey(media.storedName);
-    }
-    addFromUrl(media.fileUrl);
-    addFromUrl(media.videoUrl);
-    addFromUrl(media.posterUrl);
-    addFromUrl(media.thumbnailUrl);
-    addFromUrl(media.music?.url);
+    if (storedName) keys.add(storedName);
+    addOriginalUrlIfOwned(media.fileUrl);
+    addOriginalUrlIfOwned(media.videoUrl);
 
     if (media.qualityFiles && typeof media.qualityFiles === 'object') {
       for (const qKey of Object.values(media.qualityFiles)) {
@@ -3028,11 +3045,126 @@ class Database {
     };
   }
 
+  private hashSecurityToken(rawToken: string): string {
+    return Array.from(sha256(new TextEncoder().encode(rawToken)))
+      .map(byte => byte.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  isInternalSessionTokenRevoked(rawToken: string): boolean {
+    if (!rawToken || !Array.isArray(this.data.revoked_internal_tokens)) return false;
+    const tokenHash = this.hashSecurityToken(rawToken);
+    const now = Date.now();
+    return this.data.revoked_internal_tokens.some(entry =>
+      entry.tokenHash === tokenHash && Number(entry.expiresAt) > now
+    );
+  }
+
+  revokeInternalSessionToken(rawToken: string, expiresAtMs?: number): boolean {
+    if (!rawToken) return false;
+    if (!Array.isArray(this.data.revoked_internal_tokens)) this.data.revoked_internal_tokens = [];
+    const now = Date.now();
+    this.data.revoked_internal_tokens = this.data.revoked_internal_tokens.filter(
+      entry => Number(entry.expiresAt) > now
+    );
+    const tokenHash = this.hashSecurityToken(rawToken);
+    if (!this.data.revoked_internal_tokens.some(entry => entry.tokenHash === tokenHash)) {
+      this.data.revoked_internal_tokens.push({
+        tokenHash,
+        expiresAt: Number.isFinite(Number(expiresAtMs)) && Number(expiresAtMs) > now
+          ? Number(expiresAtMs)
+          : now + 365 * 24 * 60 * 60 * 1000,
+      });
+    }
+    this.persist();
+    return true;
+  }
+
+  startVerifiedWatchSession(mediaId: string, viewerIdentifier: string): string | null {
+    const media = this.getMediaById(mediaId);
+    const viewer = this.findUserByIdentifier(viewerIdentifier);
+    const ownerIdentifier = media?.userId || media?.userEmail;
+    const owner = ownerIdentifier ? this.findUserByIdentifier(ownerIdentifier) : undefined;
+    if (!media || media.mediaType !== 'video' || !viewer || !this.isVerifiedAccount(viewer) || !owner || owner.role === 'admin') {
+      return null;
+    }
+
+    const viewerAliases = this.getUserAliasIds(viewer, viewerIdentifier);
+    const ownerAliases = this.getUserAliasIds(owner, ownerIdentifier);
+    if (Array.from(viewerAliases).some(alias => ownerAliases.has(alias))) return null;
+
+    if (!Array.isArray(this.data.verified_watch_sessions)) this.data.verified_watch_sessions = [];
+    const now = Date.now();
+    this.data.verified_watch_sessions = this.data.verified_watch_sessions.filter(
+      session => Number(session.expiresAt) > now
+    );
+    const sessionId = uuidv4();
+    this.data.verified_watch_sessions.push({
+      tokenHash: this.hashSecurityToken(sessionId),
+      mediaId: media.id,
+      viewerId: viewer.id,
+      startedAt: now,
+      expiresAt: now + 60 * 60 * 1000,
+    });
+    if (this.data.verified_watch_sessions.length > 10_000) {
+      this.data.verified_watch_sessions = this.data.verified_watch_sessions.slice(-10_000);
+    }
+    this.persist();
+    return sessionId;
+  }
+
+  completeVerifiedWatchSession(
+    mediaId: string,
+    viewerIdentifier: string,
+    sessionId: string
+  ): { success: boolean; counted: boolean; reason?: 'invalid' | 'expired' | 'too_soon' } {
+    if (!sessionId || !Array.isArray(this.data.verified_watch_sessions)) {
+      return { success: false, counted: false, reason: 'invalid' };
+    }
+    const viewer = this.findUserByIdentifier(viewerIdentifier);
+    if (!viewer) return { success: false, counted: false, reason: 'invalid' };
+    const sessionHash = this.hashSecurityToken(sessionId);
+    const sessionIndex = this.data.verified_watch_sessions.findIndex(session =>
+      session.tokenHash === sessionHash && session.mediaId === mediaId && session.viewerId === viewer.id
+    );
+    if (sessionIndex < 0) return { success: false, counted: false, reason: 'invalid' };
+
+    const session = this.data.verified_watch_sessions[sessionIndex];
+    if (!session) return { success: false, counted: false, reason: 'invalid' };
+    const now = Date.now();
+    if (now > Number(session.expiresAt)) {
+      this.data.verified_watch_sessions.splice(sessionIndex, 1);
+      this.persist();
+      return { success: false, counted: false, reason: 'expired' };
+    }
+    const elapsedSeconds = (now - Number(session.startedAt)) / 1000;
+    if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 2) {
+      return { success: false, counted: false, reason: 'too_soon' };
+    }
+
+    this.data.verified_watch_sessions.splice(sessionIndex, 1);
+    const media = this.getMediaById(mediaId);
+    if (!media) {
+      this.persist();
+      return { success: false, counted: false, reason: 'invalid' };
+    }
+    const result = this.recordMediaView(
+      mediaId,
+      viewer.id,
+      { watchTimeSec: elapsedSeconds, durationSec: media.duration || elapsedSeconds, skipped: false },
+      elapsedSeconds,
+      false
+    );
+    return { success: true, counted: Boolean(result.challengeViewCounted) };
+  }
+
   recordMediaView(
     mediaId: string,
     viewerId?: string,
-    telemetry?: WatchTelemetryInput
-  ): { viewsCount: number; earningsEarned: number; totalEarnings?: number } {
+    telemetry?: WatchTelemetryInput,
+    serverVerifiedWatchTimeSec?: number,
+    countView: boolean = true
+  ): { viewsCount: number; earningsEarned: number; totalEarnings?: number; challengeViewCounted?: boolean } {
     const media = this.getMediaById(mediaId);
     if (!media) return { viewsCount: 0, earningsEarned: 0 };
 
@@ -3045,38 +3177,30 @@ class Database {
       (!hasExplicitWatchTime || Number(telemetry.watchTimeSec) < 1.5);
 
     let updatedTotalEarnings: number | undefined;
+    let challengeViewCounted = false;
 
     if (!isPureEarlySkip) {
-      media.viewsCount = (media.viewsCount || 0) + 1;
+      if (countView) media.viewsCount = (media.viewsCount || 0) + 1;
 
       const ownerIdentifier = media.userId || media.userEmail;
       const ownerUser = ownerIdentifier ? this.findUserByIdentifier(ownerIdentifier) : undefined;
-      const creatorId = ownerUser?.id || this.resolveCanonicalUserId(ownerIdentifier || 'usr_anonymous');
-      const creatorAliases = this.getUserAliasIds(ownerUser, ownerIdentifier || creatorId);
-      if (media.userEmail) creatorAliases.add(media.userEmail.toLowerCase());
-
-      const rawViewer =
-        viewerId && viewerId !== 'usr_anonymous' && viewerId !== 'anonymous'
-          ? String(viewerId).trim()
-          : '';
-      const viewerUser = rawViewer ? this.findUserByIdentifier(rawViewer) : undefined;
-      const canonicalViewerId = viewerUser ? viewerUser.id : '';
-      const viewerAliases = viewerUser ? this.getUserAliasIds(viewerUser, rawViewer) : new Set<string>();
-      const hasVerifiedViewerIdentity = Boolean(viewerUser && this.isVerifiedAccount(viewerUser));
       const hasGenuineWatchEngagement =
-        hasExplicitWatchTime &&
-        Number(telemetry?.watchTimeSec) >= 2 &&
+        Number.isFinite(Number(serverVerifiedWatchTimeSec)) &&
+        Number(serverVerifiedWatchTimeSec) >= 2 &&
         telemetry?.skipped !== true;
-
-      const isSelfView = Boolean(
-        canonicalViewerId &&
-        (creatorAliases.has(canonicalViewerId.toLowerCase()) ||
-          Array.from(viewerAliases).some(a => creatorAliases.has(a)))
-      );
+      const rawViewer = viewerId && viewerId !== 'usr_anonymous' && viewerId !== 'anonymous'
+        ? String(viewerId).trim()
+        : '';
+      const viewerUser = rawViewer ? this.findUserByIdentifier(rawViewer) : undefined;
+      const viewerAliases = viewerUser ? this.getUserAliasIds(viewerUser, rawViewer) : new Set<string>();
+      const ownerAliases = this.getUserAliasIds(ownerUser, ownerIdentifier || '');
+      if (media.userEmail) ownerAliases.add(media.userEmail.toLowerCase());
+      const isSelfView = Array.from(viewerAliases).some(alias => ownerAliases.has(alias));
+      const hasVerifiedViewerIdentity = Boolean(viewerUser && this.isVerifiedAccount(viewerUser));
 
       if (
         media.mediaType === 'video' &&
-        canonicalViewerId &&
+        viewerUser &&
         hasVerifiedViewerIdentity &&
         hasGenuineWatchEngagement &&
         !isSelfView &&
@@ -3098,7 +3222,7 @@ class Database {
           const evViewerUser = this.findUserByIdentifier(rawEvViewer);
           const evViewerCanonical = (evViewerUser?.id || this.resolveCanonicalUserId(rawEvViewer)).toLowerCase();
           return (
-            evViewerCanonical === canonicalViewerId.toLowerCase() ||
+            evViewerCanonical === viewerUser.id.toLowerCase() ||
             viewerAliases.has(rawEvViewer.toLowerCase()) ||
             viewerAliases.has(evViewerCanonical)
           );
@@ -3108,18 +3232,19 @@ class Database {
           this.data.challenge_view_events.push({
             id: 'cve_' + uuidv4().slice(0, 10),
             mediaId: media.id,
-            creatorId,
-            viewerId: canonicalViewerId,
+            creatorId: ownerUser?.id || this.resolveCanonicalUserId(ownerIdentifier || 'usr_anonymous'),
+            viewerId: viewerUser.id,
             isOriginal: this.isMediaOriginalVideo(media),
             viewedAt: new Date(nowMs).toISOString(),
           });
+          challengeViewCounted = true;
           if (this.data.challenge_view_events.length > 50000) {
             this.data.challenge_view_events = this.data.challenge_view_events.slice(-50000);
           }
         }
       }
 
-      if (ownerIdentifier) {
+      if (ownerIdentifier && challengeViewCounted) {
         if (media.mediaType === 'video' && ownerUser && ownerUser.role !== 'admin') {
           try {
             this.evaluateActiveChallengesForUser(ownerUser.id);
@@ -3136,6 +3261,7 @@ class Database {
     return {
       viewsCount: media.viewsCount || 0,
       earningsEarned: 0,
+      challengeViewCounted,
       ...(updatedTotalEarnings !== undefined ? { totalEarnings: updatedTotalEarnings } : {}),
     };
   }

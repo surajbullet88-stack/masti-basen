@@ -132,6 +132,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     duration: number;
     loopCount: number;
     sent: boolean;
+    watchSessionId: string | null;
+    watchSessionPromise: Promise<string | null> | null;
+    watchSessionFinishPromise: Promise<void> | null;
   }>({
     mediaId: '',
     viewerId: undefined,
@@ -140,7 +143,43 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     duration: 0,
     loopCount: 0,
     sent: false,
+    watchSessionId: null,
+    watchSessionPromise: null,
+    watchSessionFinishPromise: null,
   });
+
+  const startVerifiedWatchSession = (tracker: any) => {
+    if (!tracker?.mediaId || tracker.watchSessionPromise || tracker.watchSessionId) return;
+    if (tracker.watchSessionFinishPromise) {
+      void tracker.watchSessionFinishPromise.finally(() => startVerifiedWatchSession(tracker));
+      return;
+    }
+    tracker.watchSessionPromise = api.startVerifiedWatchSession(tracker.mediaId)
+      .then((response: any) => {
+        const sessionId = response?.success && typeof response.watchSessionId === 'string'
+          ? response.watchSessionId
+          : null;
+        tracker.watchSessionId = sessionId;
+        return sessionId;
+      })
+      .catch(() => null);
+  };
+
+  const finishVerifiedWatchSession = (tracker: any) => {
+    if (!tracker || (!tracker.watchSessionPromise && !tracker.watchSessionId)) return Promise.resolve();
+    if (tracker.watchSessionFinishPromise) return tracker.watchSessionFinishPromise;
+    tracker.watchSessionFinishPromise = (async () => {
+      const sessionId = tracker.watchSessionId || await tracker.watchSessionPromise;
+      if (sessionId) {
+        await api.completeVerifiedWatchSession(tracker.mediaId, sessionId).catch(() => {});
+      }
+      tracker.watchSessionId = null;
+      tracker.watchSessionPromise = null;
+    })().finally(() => {
+      tracker.watchSessionFinishPromise = null;
+    });
+    return tracker.watchSessionFinishPromise;
+  };
   const [showCommentsDrawer, setShowCommentsDrawer] = useState(false);
 
   // Video Quality Control State (Low, High, Medium, Auto, 260p, 360p, 460p, 720p, 1080p)
@@ -619,6 +658,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         duration: activeItem.duration || 0,
         loopCount: 0,
         sent: false,
+        watchSessionId: null,
+        watchSessionPromise: null,
+        watchSessionFinishPromise: null,
       };
 
       // Record 1 real view per modal open on this media
@@ -706,6 +748,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     return () => {
       const t = watchTrackerRef.current;
+      void finishVerifiedWatchSession(t);
       if (t.mediaId && t.viewerId && !t.sent) {
         t.sent = true;
         const durationSec = Math.max(1, t.duration || 15);
@@ -1346,11 +1389,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 shouldAutoPlayRef.current = false;
                 setIsPlaying(true);
                 setHasPlaybackStarted(true);
+                const tracker = watchTrackerRef.current;
+                if (tracker.mediaId === activeItem?.id) startVerifiedWatchSession(tracker);
                 if (videoRef.current) {
                   setBufferHealthSec(computeBufferHealthSeconds(videoRef.current));
                 }
               }}
-              onPause={() => setIsPlaying(false)}
+              onPause={() => {
+                setIsPlaying(false);
+                const tracker = watchTrackerRef.current;
+                if (tracker.mediaId === activeItem?.id) void finishVerifiedWatchSession(tracker);
+              }}
               onEnded={() => {
                 if (watchTrackerRef.current.mediaId === activeItem?.id) {
                   watchTrackerRef.current.loopCount += 1;

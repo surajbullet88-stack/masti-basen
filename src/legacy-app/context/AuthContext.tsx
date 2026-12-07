@@ -523,6 +523,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = () => {
     explicitLogoutRef.current = true;
+    const logoutToken = token || (typeof window !== 'undefined' ? localStorage.getItem('mb_token') : null);
+    if (logoutToken && !logoutToken.startsWith('mb_')) {
+      void fetchWithOriginFallback('/api/auth/logout', {
+        method: 'POST',
+        keepalive: true,
+        headers: { Authorization: `Bearer ${logoutToken}` },
+      }).catch(() => {});
+    }
     clearSession();
     firebaseSignOut(auth).catch(() => {});
   };

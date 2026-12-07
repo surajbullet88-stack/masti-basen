@@ -261,6 +261,7 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
   // 3. Try verifying as an internal MastiBase JWT.
   try {
     const decoded = jwt.verify(tokenOrKey, getJwtSecret()) as { id?: string; email?: string; firebaseUid?: string };
+    if (db.isInternalSessionTokenRevoked(tokenOrKey)) return undefined;
     if (decoded?.id) {
       const user = db.findUserByIdentifier(decoded.id);
       if (user) return user;
