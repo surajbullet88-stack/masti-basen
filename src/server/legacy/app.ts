@@ -13,6 +13,7 @@ import hlsRouter from './routes/hls';
 import challengesRouter from './routes/challenges';
 import { db } from './db';
 import { authenticate, getTrustedBaseUrl, requireAdmin } from './middleware/auth';
+import { isServerFfmpegAvailable } from './services/serverAutoQuality';
 
 
 
@@ -33,7 +34,8 @@ const getApiRootDiscovery = (req: express.Request) => {
     timestamp: new Date().toISOString(),
     config: {
       baseUrl,
-      authHeader: 'x-api-key'
+      authHeader: 'x-api-key',
+      serverAutoQuality: isServerFfmpegAvailable()
     },
     admob: {
       isAdMobEnabled: Boolean(admob.isAdMobEnabled),
