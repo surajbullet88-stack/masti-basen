@@ -1740,36 +1740,13 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                     </div>
                   </div>
 
-                  {/* Quality Builder Pill (bottom-left) */}
-                  {isVideo && !item.storedName?.startsWith('external_') && (isBuildingThis || (canBuildThis && needsBuild)) && (
-                    <div className="absolute bottom-2.5 left-2.5 z-10 pointer-events-auto">
-                      {isBuildingThis ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-600/95 text-[10px] font-bold text-white shadow-md">
-                          <RefreshCw className="w-3 h-3 animate-spin" />
-                          <span>{activeQualityJob?.quality} {activeQualityJob?.percent}%</span>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onBuildVideoQualities?.(item);
-                          }}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold text-white shadow-md transition-colors ${
-                            item.qualityStatus === 'failed'
-                              ? 'bg-rose-600 hover:bg-rose-500'
-                              : 'bg-amber-600 hover:bg-amber-500'
-                          }`}
-                          title={`Build real ${eligibleQualities.join(', ')} MP4 variants`}
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          <span>
-                            {item.qualityStatus === 'failed'
-                              ? 'Retry Qualities'
-                              : `Build ${eligibleQualities.length}Q`}
-                          </span>
-                        </button>
-                      )}
+                  {/* Quality Auto-Build Status Pill (bottom-left) */}
+                  {isVideo && !item.storedName?.startsWith('external_') && (isBuildingThis || needsBuild) && (
+                    <div className="absolute bottom-2.5 left-2.5 z-10 pointer-events-none">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-600/95 text-[10px] font-bold text-white shadow-md">
+                        <RefreshCw className="w-3 h-3 animate-spin" />
+                        <span>{isBuildingThis ? `${activeQualityJob?.quality} ${activeQualityJob?.percent}%` : 'Auto Building...'}</span>
+                      </span>
                     </div>
                   )}
 
@@ -2184,27 +2161,11 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                                   {savedQualities.length}/{eligibleQualities.length}Q Ready
                                 </span>
                               )}
-                              {isVideo && isBuildingThis && (
+                              {isVideo && (isBuildingThis || needsBuild) && (
                                 <span className="px-1.5 py-0.2 rounded bg-cyan-950/90 text-[9px] font-mono font-bold text-cyan-300 border border-cyan-700/60 shrink-0 inline-flex items-center gap-1">
                                   <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                                  {activeQualityJob?.quality} {activeQualityJob?.percent}%
+                                  {isBuildingThis ? `${activeQualityJob?.quality} ${activeQualityJob?.percent}%` : 'Auto Building...'}
                                 </span>
-                              )}
-                              {isVideo && !isBuildingThis && canBuildThis && needsBuild && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onBuildVideoQualities?.(item);
-                                  }}
-                                  className={`px-1.5 py-0.2 rounded text-[9px] font-bold shrink-0 transition-colors ${
-                                    item.qualityStatus === 'failed'
-                                      ? 'bg-rose-600/90 hover:bg-rose-500 text-white'
-                                      : 'bg-amber-600/90 hover:bg-amber-500 text-white'
-                                  }`}
-                                >
-                                  {item.qualityStatus === 'failed' ? 'Retry Qualities' : `Build ${eligibleQualities.length}Q`}
-                                </button>
                               )}
                             </div>
                             <div className="flex items-center gap-1.5 mt-0.5">

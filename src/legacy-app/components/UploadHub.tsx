@@ -292,12 +292,14 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
 
     setIsUploading(true);
     let hadFailure = false;
+    let hadOriginalSaved = false;
 
     // Upload items sequentially or in small parallel batches with real progress
     for (const item of pendingItems) {
       setQueue(prev => prev.map(q => q.id === item.id ? { ...q, status: 'uploading', progress: 10 } : q));
 
       if (item.status === 'quality_failed' && item.uploadedMedia) {
+        hadOriginalSaved = true;
         try {
           const refreshed = await api.getMediaById(item.uploadedMedia.id);
           if (!refreshed.success || !refreshed.data) throw new Error(refreshed.error || 'Saved video nahi mili.');
@@ -347,6 +349,7 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
           );
 
           if (urlRes.success && urlRes.data) {
+            hadOriginalSaved = true;
             const uploaded = urlRes.data;
             setQueue(prev => prev.map(q => q.id === item.id ? {
               ...q,
@@ -428,10 +431,11 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
         );
 
         if (result.success) {
+          hadOriginalSaved = true;
           const uploaded = Array.isArray(result.data) ? result.data[0] : result.data;
           const uploadedUrl = uploaded?.fileUrl;
           let qualityError: string | undefined;
-          if (item.mediaType === 'video' && uploaded?.id) {
+          if (item.mediaType === 'video' && uploaded?.id && !(uploaded as any)?.serverAutoQuality) {
             try {
               await api.generateQualities(uploaded, item.file, ({ quality, percent }) => {
                 setQueue(prev => prev.map(q => q.id === item.id ? { ...q, qualityProgress: `${quality} ban rahi hai ${percent}%`, progress: percent } : q));
@@ -470,7 +474,15 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
     }
 
     setIsUploading(false);
-    showToast(hadFailure ? 'error' : 'success', hadFailure ? 'Upload incomplete' : 'Upload Processing Complete', hadFailure ? 'Kuchh files ya qualities adhuri hain. Dobara koshish karein; saved original surakshit hai.' : 'Uploaded media files are now available on Masti Bash Cloud CDN.');
+    showToast(
+      hadFailure ? 'error' : 'success',
+      hadFailure ? (hadOriginalSaved ? 'Upload incomplete' : 'Upload failed') : 'Upload Processing Complete',
+      hadFailure
+        ? (hadOriginalSaved
+            ? 'Kuchh files ya qualities adhuri hain. Dobara koshish karein; saved original surakshit hai.'
+            : 'File upload nahi ho saki. Kripya connection check karke dobara koshish karein.')
+        : 'Uploaded media files are now available on Masti Bash Cloud CDN.'
+    );
     if (onUploadComplete) {
       onUploadComplete();
     }
@@ -868,12 +880,17 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
                   </div>
 
                   {/* Info & Progress */}
-                  <div className="flex-1 min-w-0">
+                  <div className="flex-1 min-w-0 overflow-hidden">
                     <div className="flex items-center justify-between gap-2 mb-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-xs font-bold text-white truncate max-w-xs">
-                          {item.title || item.file?.name || item.importedUrl || 'Video Link'}
-                        </span>
+                      <span className="text-xs font-bold text-white truncate min-w-0 flex-1">
+                        {item.title || item.file?.name || item.importedUrl || 'Video Link'}
+                      </span>
+                      <span className="text-[11px] text-slate-400 shrink-0 font-mono whitespace-nowrap">
+                        {item.file ? formatBytes(item.file.size) : 'Video URL'}
+                      </span>
+                    </div>
+                    {(item.posterPreviewUrl || item.qualityBadge || item.duration) && (
+                      <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
                         {item.posterPreviewUrl && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/30 text-amber-300 font-mono text-[9px] font-bold shrink-0">
                             Cover
@@ -890,10 +907,7 @@ export const UploadHub: React.FC<UploadHubProps> = ({ onUploadComplete, onNaviga
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] text-slate-400 shrink-0 font-mono">
-                        {item.file ? formatBytes(item.file.size) : 'Video URL'}
-                      </span>
-                    </div>
+                    )}
 
                     {/* Progress Bar */}
                     <div className="w-full bg-slate-950 rounded-full h-1.5 overflow-hidden border border-slate-800">

@@ -9,6 +9,7 @@ import { CommentsDrawer } from './CommentsDrawer.js';
 import { RichCaption } from './RichCaption.js';
 import { Button } from '@/components/ui/button';
 import { restorePlaybackQuality } from '../utils/playbackQuality';
+import { getEligibleQualitiesForMedia } from '../utils/autoQualityQueue';
 import Hls from 'hls.js';
 import {
   readBrowserNetworkSnapshot,
@@ -212,7 +213,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   }, [measuredMbps, bufferHealthSec, stallCount]);
 
   const [showQualityMenu, setShowQualityMenu] = useState(false);
-  const [encodingProgress, setEncodingProgress] = useState<string | null>(null);
   const targetSeekTimeRef = useRef<number | null>(null);
   const wasPlayingRef = useRef<boolean>(false);
   const shouldAutoPlayRef = useRef<boolean>(true);
@@ -272,6 +272,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const availablePersistedQualities = activeItem
     ? Object.keys(activeItem.qualityUrls || {}).filter((q) => q !== 'auto')
     : [];
+  const eligibleQualities = activeItem ? getEligibleQualitiesForMedia(activeItem) : [];
+  const hasMissingEligibleQuality = Boolean(
+    activeItem &&
+      activeItem.mediaType === 'video' &&
+      !activeItem.storedName?.startsWith('external_') &&
+      eligibleQualities.some((q) => !activeItem.qualityUrls?.[q] || !activeItem.hlsFiles?.[q]?.playlist)
+  );
   const autoTargetQuality = selectAdaptiveQuality({
     availableQualities: availablePersistedQualities,
     selectedQuality: 'auto',
@@ -361,6 +368,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     targetSeekTimeRef.current = null;
     shouldAutoPlayRef.current = Boolean(media?.id);
   }, [media?.id]);
+
+  // Automatically poll backend while video qualities / HLS are still building so UI updates live without manual clicks
+  useEffect(() => {
+    if (!activeItem?.id || !hasMissingEligibleQuality) return;
+    let cancelled = false;
+    const poll = async () => {
+      const refreshed = await api.getMediaById(activeItem.id).catch(() => null);
+      if (!cancelled && refreshed?.success && refreshed.data) {
+        updateMediaAndNotify(activeItem.id, refreshed.data);
+      }
+    };
+    const timer = window.setInterval(poll, 3500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeItem?.id, hasMissingEligibleQuality]);
 
   // Keep current playback position & playing state when MP4 fallback resolution switches automatically on 4G <-> 5G
   useEffect(() => {
@@ -1014,7 +1038,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleQualityChange = (newQuality: VideoQualityLevel | 'auto') => {
     if (newQuality !== 'auto' && !activeItem?.qualityUrls?.[newQuality]) {
-      showToast('info', 'Yeh quality abhi tayyar nahi', `${newQuality} ki alag video file abhi nahi bani, isliye video ki chalti quality nahi badli. Owner ya admin “Asli qualities banao / retry” dabakar ise bana sakte hain.`);
+      showToast('info', 'Yeh quality abhi tayyar ho rahi hai', `${newQuality} background mein automatically ban rahi hai; kuchh hi der mein tayyar ho jayegi.`);
       return;
     }
     if (newQuality === selectedQuality) {
@@ -1945,7 +1969,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   { q: '460p', label: '460p', res: '480p SD' },
                   { q: '360p', label: '360p', res: 'Saver' },
                   { q: '260p', label: '260p', res: 'Super Saver' }
-                ].map((item) => (
+                ]
+                  .filter((item) => item.q === 'auto' || eligibleQualities.includes(item.q as any))
+                  .map((item) => (
                   <Button
                     key={item.q}
                     type="button"
@@ -1956,31 +1982,22 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     }`}
                   >
                     <span className="text-xs font-bold leading-tight">{item.label}</span>
-                    <span className="text-[9px] leading-tight mt-0.5">{item.q === 'auto' ? 'HLS Auto' : activeItem.qualityUrls?.[item.q] ? 'Taiyar' : 'Abhi nahi bani'}</span>
+                    <span className="text-[9px] leading-tight mt-0.5">
+                      {item.q === 'auto'
+                        ? 'HLS Auto'
+                        : activeItem.qualityUrls?.[item.q]
+                        ? 'Taiyar'
+                        : 'Ban rahi hai...'}
+                    </span>
                   </Button>
                 ))}
               </div>
 
-              {(user?.role === 'admin' || user?.id === activeItem.userId) && (
-                <Button variant="outline" size="sm" disabled={!!encodingProgress} className="w-full" onClick={async () => {
-                  const id = activeItem.id;
-                  setEncodingProgress('Original video download ho raha hai…');
-                  try {
-                    const updated = await api.generateQualities(activeItem, undefined, ({ quality, percent }) => {
-                      setEncodingProgress(`${quality} ban rahi hai ${percent}%`);
-                    });
-                    setCurrentMedia(previous => previous?.id === id ? updated : previous);
-                    onMediaUpdated?.(updated);
-                    showToast('success', 'Real qualities & HLS ready', 'Original resolution tak ki alag MP4 & HLS segments save ho gayi hain.');
-                  } catch (error: any) {
-                    showToast('error', 'Quality generation incomplete', error.message);
-                    const refreshed = await api.getMediaById(id).catch(() => null);
-                    if (refreshed?.success) setCurrentMedia(previous => previous?.id === id ? refreshed.data : previous);
-                  } finally { setEncodingProgress(null); }
-                }}>
-                  <RefreshCw className={encodingProgress ? 'animate-spin' : ''} />
-                  {encodingProgress || 'Asli qualities + HLS banao / retry'}
-                </Button>
+              {hasMissingEligibleQuality && (
+                <div className="w-full px-3 py-2 rounded-lg bg-purple-950/40 border border-purple-700/40 text-purple-200 text-xs font-medium flex items-center justify-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-purple-400" />
+                  <span>Sabhi qualities + HLS automatically ban rahi hain...</span>
+                </div>
               )}
 
               <div className="pt-1 flex items-center justify-between text-[11px] text-slate-400">
