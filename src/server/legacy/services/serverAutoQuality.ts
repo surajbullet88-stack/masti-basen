@@ -10,6 +10,8 @@ import {
 export interface ServerStorageBridge {
   readUploadBuffer: (key: string) => Promise<Uint8Array>;
   saveUploadBuffer: (key: string, value: Uint8Array | string, contentType: string) => Promise<void>;
+  resolveLocalUploadPath?: (key: string) => string | null;
+  saveUploadFile?: (key: string, sourceFilePath: string, contentType: string) => Promise<number>;
   patchMediaRecord: (mediaId: string, patch: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -151,14 +153,29 @@ export async function processPendingMediaQualitiesNow(
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-autoq-'));
   try {
-    const sourceBytes = await storage.readUploadBuffer(initial.storedName);
-    if (!sourceBytes || sourceBytes.byteLength < 64 || sourceBytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
-      return false;
-    }
-
     const srcExt = path.posix.extname(initial.storedName) || '.mp4';
-    const sourcePath = path.join(tmpDir, `source${srcExt}`);
-    fs.writeFileSync(sourcePath, Buffer.from(sourceBytes));
+    const existingLocalPath = storage.resolveLocalUploadPath?.(initial.storedName) ?? null;
+    const sourcePath = existingLocalPath || path.join(tmpDir, `source${srcExt}`);
+    if (existingLocalPath) {
+      const stat = fs.statSync(existingLocalPath);
+      if (stat.size < 64 || stat.size > MAX_UPLOAD_FILE_BYTES) {
+        await storage.patchMediaRecord(mediaId, { qualityStatus: 'failed' }).catch(() => undefined);
+        return false;
+      }
+    } else {
+      let sourceBytes: Uint8Array | null = null;
+      try {
+        sourceBytes = await storage.readUploadBuffer(initial.storedName);
+      } catch {
+        await storage.patchMediaRecord(mediaId, { qualityStatus: 'failed' }).catch(() => undefined);
+        return false;
+      }
+      if (!sourceBytes || sourceBytes.byteLength < 64 || sourceBytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
+        await storage.patchMediaRecord(mediaId, { qualityStatus: 'failed' }).catch(() => undefined);
+        return false;
+      }
+      fs.writeFileSync(sourcePath, Buffer.from(sourceBytes));
+    }
 
     let probed: {
       width?: number | undefined;
@@ -251,17 +268,28 @@ export async function processPendingMediaQualitiesNow(
             '+faststart',
             mp4TmpPath,
           ];
-          await execFileAsync('ffmpeg', ffmpegArgs, 180_000);
-          const mp4Bytes = new Uint8Array(fs.readFileSync(mp4TmpPath));
-          if (mp4Bytes.byteLength < 1000) {
+          await execFileAsync('ffmpeg', ffmpegArgs, 1_800_000);
+          const mp4Stat = fs.statSync(mp4TmpPath);
+          if (mp4Stat.size < 1000) {
             throw new Error(`Encoded ${quality} MP4 is empty`);
           }
-          await storage.saveUploadBuffer(mp4Key, mp4Bytes, 'video/mp4');
-          mp4Size = mp4Bytes.byteLength;
+          if (typeof storage.saveUploadFile === 'function') {
+            mp4Size = await storage.saveUploadFile(mp4Key, mp4TmpPath, 'video/mp4');
+          } else {
+            const mp4Bytes = new Uint8Array(fs.readFileSync(mp4TmpPath));
+            await storage.saveUploadBuffer(mp4Key, mp4Bytes, 'video/mp4');
+            mp4Size = mp4Bytes.byteLength;
+          }
         } else {
-          const existingBytes = await storage.readUploadBuffer(existingMp4Key);
-          fs.writeFileSync(mp4TmpPath, Buffer.from(existingBytes));
-          if (!mp4Size) mp4Size = existingBytes.byteLength;
+          const existingLocalQuality = storage.resolveLocalUploadPath?.(existingMp4Key) ?? null;
+          if (existingLocalQuality) {
+            fs.copyFileSync(existingLocalQuality, mp4TmpPath);
+            if (!mp4Size) mp4Size = fs.statSync(mp4TmpPath).size;
+          } else {
+            const existingBytes = await storage.readUploadBuffer(existingMp4Key);
+            fs.writeFileSync(mp4TmpPath, Buffer.from(existingBytes));
+            if (!mp4Size) mp4Size = existingBytes.byteLength;
+          }
         }
 
         let hlsEntry = existingHls;
@@ -289,7 +317,7 @@ export async function processPendingMediaQualitiesNow(
               segPattern,
               playlistTmpPath,
             ],
-            90_000
+            600_000
           );
 
           const playlistText = fs.readFileSync(playlistTmpPath, 'utf-8');
@@ -411,7 +439,6 @@ export function schedulePendingVideosSweep(
   const videos = db.getAllMedia({ mediaType: 'video' });
   for (const item of videos) {
     if (!item || !item.storedName || item.storedName.startsWith('external_')) continue;
-    if (item.qualityStatus === 'failed') continue;
     if (!options?.force && sweptMediaIds.has(item.id)) continue;
 
     const eligible = item.width && item.height
@@ -421,7 +448,12 @@ export function schedulePendingVideosSweep(
       eligible.length > 0 &&
       eligible.some((q) => !item.qualityFiles?.[q] || !item.hlsFiles?.[q]?.playlist);
 
-    if (item.qualityStatus === 'pending' || !item.qualityStatus || hasMissingQuality) {
+    if (item.qualityStatus === 'failed' && typeof storage.resolveLocalUploadPath === 'function' && !storage.resolveLocalUploadPath(item.storedName)) {
+      sweptMediaIds.add(item.id);
+      continue;
+    }
+
+    if (item.qualityStatus === 'pending' || item.qualityStatus === 'failed' || !item.qualityStatus || hasMissingQuality) {
       if (scheduleServerAutoQuality(item.id, storage, options)) {
         sweptMediaIds.add(item.id);
         scheduledAny = true;

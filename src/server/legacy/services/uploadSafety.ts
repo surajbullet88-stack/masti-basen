@@ -1,11 +1,11 @@
 import path from 'pathe';
 
-export const MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024; // 100 MB per file
+export const MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024 * 1024; // 100 GB per file (effectively unlimited)
 export const MAX_UPLOAD_FILES = 10;
 export const MAX_HLS_SEGMENT_BYTES = 16 * 1024 * 1024; // 16 MB per HLS segment
 export const MAX_HLS_PLAYLIST_BYTES = 512 * 1024; // 512 KB per HLS playlist
-export const MAX_HLS_SEGMENTS_COUNT = 600;
-export const MAX_HLS_TOTAL_BYTES = MAX_UPLOAD_FILE_BYTES; // 100 MB max per HLS variant upload
+export const MAX_HLS_SEGMENTS_COUNT = 20_000; // supports 11+ hours at 2s segments
+export const MAX_HLS_TOTAL_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB max per HLS variant upload
 
 export const IMAGE_MIME_ALLOWLIST: Record<string, readonly string[]> = {
   '.jpg': ['image/jpeg', 'image/jpg'],

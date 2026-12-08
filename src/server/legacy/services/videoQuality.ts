@@ -608,7 +608,7 @@ export async function saveHlsVariantAssets(
     }
     incomingTotalBytes += segLen;
     if (incomingTotalBytes > MAX_HLS_TOTAL_BYTES) {
-      return { ok: false, status: 413, error: 'Total HLS upload exceeds maximum allowed size (100 MB)' };
+      return { ok: false, status: 413, error: 'Total HLS upload exceeds maximum allowed size' };
     }
   }
 
