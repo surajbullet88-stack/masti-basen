@@ -45,11 +45,9 @@ function MainLayout() {
   const [selectedImage, setSelectedImage] = useState<MediaFile | null>(null);
   const [selectedAudio, setSelectedAudio] = useState<MediaFile | null>(null);
 
-  // Automatic 260p-1080p quality builder state (browser-only)
-  const [autoQualityEnabled, setAutoQualityEnabled] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    return localStorage.getItem('masti_auto_quality_enabled') !== 'false';
-  });
+  // Automatic 260p-1080p quality builder state (always active)
+  const [autoQualityEnabled, setAutoQualityEnabled] = useState<boolean>(true);
+  const [serverAutoQualityActive, setServerAutoQualityActive] = useState<boolean>(false);
   const [activeQualityJob, setActiveQualityJob] = useState<{
     mediaId: string;
     title: string;
@@ -103,6 +101,14 @@ function MainLayout() {
 
   useEffect(() => {
     fetchMedia();
+    fetch('/api/v1/health')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.config?.serverAutoQuality) {
+          setServerAutoQualityActive(true);
+        }
+      })
+      .catch(() => undefined);
     const handleUrlChange = () => {
       fetchMedia(false);
     };
@@ -110,18 +116,19 @@ function MainLayout() {
     return () => window.removeEventListener('masti_server_url_changed', handleUrlChange);
   }, [isAuthenticated, fetchMedia]);
 
-  // Background poll every 15s so new Masti Video uploads appear automatically
+  const qualityStats = useMemo(() => countVideoQualityStats(media, user), [media, user]);
+
+  // Background poll (4s while videos are auto-building, 15s otherwise) so newly encoded qualities appear automatically
   useEffect(() => {
     if (typeof window === 'undefined' || !isAuthenticated) return;
+    const intervalMs = qualityStats.pendingCount > 0 || qualityStats.failedCount > 0 ? 4000 : 15000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         fetchMedia(false, true);
       }
-    }, 15000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isAuthenticated, fetchMedia]);
-
-  const qualityStats = useMemo(() => countVideoQualityStats(media, user), [media, user]);
+  }, [isAuthenticated, fetchMedia, qualityStats.pendingCount, qualityStats.failedCount]);
 
   const processSingleVideoQuality = useCallback(async (target: MediaFile, notifyOnError = false) => {
     if (isProcessingQualityRef.current) return false;
@@ -155,14 +162,14 @@ function MainLayout() {
     }
   }, [showToast]);
 
-  // Browser-only automatic processor for pending Masti Video uploads
+  // Browser-only automatic fallback processor when server-side FFmpeg is unavailable
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (!autoQualityEnabled || !isAuthenticated || !user || isProcessingQualityRef.current) return;
+    if (serverAutoQualityActive || !autoQualityEnabled || !isAuthenticated || !user || isProcessingQualityRef.current) return;
     const next = getNextPendingQualityVideo(media, user, skippedAutoQualityIdsRef.current);
     if (!next) return;
     void processSingleVideoQuality(next, false);
-  }, [autoQualityEnabled, isAuthenticated, user, media, activeQualityJob, processSingleVideoQuality]);
+  }, [serverAutoQualityActive, autoQualityEnabled, isAuthenticated, user, media, activeQualityJob, processSingleVideoQuality]);
 
   const handleToggleAutoQuality = () => {
     setAutoQualityEnabled(prev => {
