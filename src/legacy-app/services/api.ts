@@ -64,7 +64,28 @@ const apiFetch = async (input: string, init?: RequestInit) => {
     return customInit;
   };
 
-  const response = await fetch(apiUrl(input), buildInit());
+  const targetUrl = apiUrl(input);
+  let response: Response;
+  try {
+    response = await fetch(targetUrl, buildInit());
+  } catch (err) {
+    if (targetUrl !== input && typeof window !== 'undefined') {
+      localStorage.removeItem('mb_custom_server_url');
+      response = await fetch(input, buildInit());
+    } else {
+      throw err;
+    }
+  }
+
+  if (
+    (response.status === 530 || response.status === 502 || response.status === 503) &&
+    targetUrl !== input &&
+    typeof window !== 'undefined'
+  ) {
+    localStorage.removeItem('mb_custom_server_url');
+    response = await fetch(input, buildInit());
+  }
+
   const isAuthEndpoint =
     input.includes('/api/auth/firebase-login') ||
     input.includes('/api/auth/login') ||
@@ -165,14 +186,11 @@ export const api = {
       if (!response.ok || !data.success) throw new Error(data.error || 'Quality status save nahi hua.');
       return data.data;
     } catch (error) {
-      await apiFetch(`/api/v1/media/${activeMedia.id}/quality-status`, {
-        method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ status: 'failed' }),
-      }).catch(() => undefined);
       throw error;
     }
   },
-  // Upload files with real progress callback
-  uploadFiles: (
+  // Upload files with real progress callback (automatically chunks files > 8 MB)
+  uploadFiles: async (
     files: File[],
     onProgress?: (progress: number) => void,
     folder: string = 'general',
@@ -193,6 +211,128 @@ export const api = {
       }>;
     }
   ): Promise<{ success: boolean; data?: MediaFile | MediaFile[]; error?: string }> => {
+    const CHUNK_THRESHOLD_BYTES = 8 * 1024 * 1024;
+    const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+
+    if (files.length > 1 && files.some((f) => f && f.size > CHUNK_THRESHOLD_BYTES)) {
+      const uploadedItems: MediaFile[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i]!;
+        const singleRes = await api.uploadFiles(
+          [f],
+          onProgress
+            ? (p) => onProgress(Math.round(((i + p / 100) / files.length) * 100))
+            : undefined,
+          folder,
+          tags,
+          metadata,
+          extraFields
+        );
+        if (!singleRes.success) {
+          return singleRes;
+        }
+        const item = Array.isArray(singleRes.data) ? singleRes.data[0] : singleRes.data;
+        if (item) uploadedItems.push(item);
+      }
+      return { success: true, data: uploadedItems };
+    }
+
+    const uploadSingleLargeFileChunked = async (file: File): Promise<{ success: boolean; data?: MediaFile; error?: string; unsupported?: boolean }> => {
+      const uploadId = `mb_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+      const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
+
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * CHUNK_SIZE_BYTES;
+        const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
+        const chunkBlob = file.slice(start, end);
+
+        let lastChunkErr = '';
+        let chunkOk = false;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+          }
+          const fd = new FormData();
+          fd.append('uploadId', uploadId);
+          fd.append('chunkIndex', String(chunkIndex));
+          fd.append('totalChunks', String(totalChunks));
+          fd.append('chunk', chunkBlob, `${file.name}.part`);
+
+          try {
+            const headers = getAuthHeaders();
+            delete headers['Content-Type'];
+            const res = await apiFetch('/api/v1/media/upload-chunk', {
+              method: 'POST',
+              headers,
+              body: fd
+            });
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              return { success: false, unsupported: true };
+            }
+            const parsed = await parseSafeJson(res);
+            if (res.ok && parsed.success) {
+              chunkOk = true;
+              break;
+            }
+            lastChunkErr = parsed.error || `Upload failed: HTTP ${res.status} error`;
+            if (res.status < 500 && res.status !== 429) break;
+          } catch (err: any) {
+            lastChunkErr = err?.message || 'Network error during chunk upload';
+          }
+        }
+        if (!chunkOk) {
+          return { success: false, error: lastChunkErr || 'Chunk upload failed' };
+        }
+        if (onProgress) {
+          onProgress(Math.min(95, Math.round(((chunkIndex + 1) / totalChunks) * 95)));
+        }
+      }
+
+      const perItem = extraFields?.itemDetails?.[file.name] || extraFields?.itemDetails?.['0'];
+      const completeRes = await apiFetch('/api/v1/media/upload-complete', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          uploadId,
+          totalChunks,
+          fileName: file.name,
+          mimeType: file.type || 'video/mp4',
+          folder,
+          tags,
+          metadata,
+          title: perItem?.title ?? extraFields?.title,
+          caption: perItem?.caption ?? extraFields?.caption,
+          soundtrackTitle: perItem?.soundtrackTitle ?? extraFields?.soundtrackTitle,
+          audioUrl: perItem?.audioUrl ?? extraFields?.audioUrl,
+          music: perItem?.music
+        })
+      });
+      const completeData = await parseSafeJson(completeRes);
+      if (completeRes.ok && completeData.success) {
+        if (onProgress) onProgress(100);
+        return { success: true, data: completeData.data || completeData.files?.[0] };
+      }
+      if (
+        completeRes.status === 404 ||
+        completeRes.status === 405 ||
+        completeRes.status === 501 ||
+        (file.size <= 95 * 1024 * 1024 && /missing upload chunk|not supported/i.test(String(completeData?.error || '')))
+      ) {
+        return { success: false, unsupported: true };
+      }
+      return {
+        success: false,
+        error: completeData.error || `Upload failed: HTTP ${completeRes.status} error`
+      };
+    };
+
+    if (files.length === 1 && files[0] && files[0].size > CHUNK_THRESHOLD_BYTES) {
+      const chunked = await uploadSingleLargeFileChunked(files[0]);
+      if (!chunked.unsupported) {
+        return { success: chunked.success, data: chunked.data, error: chunked.error };
+      }
+    }
+
     return new Promise((resolve) => {
       const formData = new FormData();
       for (const file of files) {
@@ -236,10 +376,13 @@ export const api = {
           if (xhr.status >= 200 && xhr.status < 300 && response.success) {
             resolve({ success: true, data: response.data || response.files });
           } else {
-            resolve({ success: false, error: response.error || `Upload failed with status ${xhr.status}` });
+            resolve({ success: false, error: response.error || `Upload failed: HTTP ${xhr.status} error` });
           }
-        } catch (err) {
-          resolve({ success: false, error: 'Failed to parse upload server response' });
+        } catch {
+          resolve({
+            success: false,
+            error: xhr.status ? `Upload failed: HTTP ${xhr.status} error` : 'Failed to parse upload server response'
+          });
         }
       };
 
