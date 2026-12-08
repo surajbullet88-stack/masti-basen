@@ -494,11 +494,13 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
         repostedFromId: req.body.repostedFromId ? String(req.body.repostedFromId) : undefined
       });
 
+      let serverAutoScheduled = false;
       if (isVideo && typeof (req as any)._scheduleAutoQuality === 'function') {
-        (req as any)._scheduleAutoQuality(created.id);
+        serverAutoScheduled = Boolean((req as any)._scheduleAutoQuality(created.id));
       }
 
-      return enrichMediaItem(created, req);
+      const enrichedItem = enrichMediaItem(created, req);
+      return serverAutoScheduled ? { ...enrichedItem, serverAutoQuality: true } : enrichedItem;
     }));
 
     const firstItem = uploadedMedia[0];
@@ -520,6 +522,192 @@ router.post('/upload', authenticate, upload.any(), async (req: AuthenticatedRequ
     return res.status(status).json({
       success: false,
       error: err.message || 'Internal server error during upload'
+    });
+  }
+});
+
+// 1b. Chunked Upload Part (Supports large videos > 8MB through reverse proxies / mobile connections)
+router.post('/upload-chunk', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (typeof (req as any)._saveUploadChunk !== 'function') {
+      return res.status(501).json({ success: false, error: 'Chunked upload is not supported in this runtime.' });
+    }
+    const fd: FormData | undefined = (req as any)._formData;
+    const uploadId = String(req.body?.uploadId || fd?.get('uploadId') || '').trim();
+    const chunkIndex = Number(req.body?.chunkIndex ?? fd?.get('chunkIndex'));
+    const totalChunks = Number(req.body?.totalChunks ?? fd?.get('totalChunks'));
+    const chunkField = fd?.get('chunk');
+    if (!chunkField || typeof chunkField === 'string') {
+      return res.status(400).json({ success: false, error: 'Missing chunk binary payload.' });
+    }
+    const bytes = new Uint8Array(await (chunkField as File).arrayBuffer());
+    await (req as any)._saveUploadChunk(uploadId, chunkIndex, totalChunks, bytes);
+    return res.status(200).json({ success: true, uploadId, chunkIndex, totalChunks });
+  } catch (err: any) {
+    const status = Number(err?.statusCode) || 400;
+    return res.status(status).json({ success: false, error: err?.message || 'Chunk upload failed' });
+  }
+});
+
+// 1c. Finalize Chunked Upload
+router.post('/upload-complete', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (typeof (req as any)._assembleUploadChunks !== 'function') {
+      return res.status(501).json({ success: false, error: 'Chunked upload is not supported in this runtime.' });
+    }
+    const uploadId = String(req.body?.uploadId || '').trim();
+    const totalChunks = Number(req.body?.totalChunks);
+    const originalName = String(req.body?.fileName || 'video.mp4').trim();
+    const incomingMime = String(req.body?.mimeType || 'video/mp4').trim();
+
+    const checked = validateUploadFile(
+      { originalname: originalName, mimetype: incomingMime } as Express.Multer.File,
+      'media'
+    );
+    if (!checked.ok) {
+      return res.status(400).json({ success: false, error: checked.error });
+    }
+
+    if (req.body.visibility !== undefined && !['public', 'private', 'unlisted'].includes(String(req.body.visibility))) {
+      return res.status(400).json({ success: false, error: 'Visibility must be public, private, or unlisted.' });
+    }
+    const requestedVisibility = (req.body.visibility as 'public' | 'private' | 'unlisted') || 'public';
+
+    const ext = path.extname(originalName).toLowerCase() || '.mp4';
+    const storedName = sanitizeUploadFilename(originalName, 'mb', ext);
+    const assembled = await (req as any)._assembleUploadChunks(uploadId, totalChunks, storedName, incomingMime);
+
+    let userId = req.user!.id;
+    let userName = req.user!.name || 'Masti Creator';
+    let userAvatar = (req.user as any)?.avatarUrl as string | undefined;
+    let userEmail: string | undefined = req.user!.email;
+
+    const isVideo = incomingMime.startsWith('video/') || Boolean(originalName.match(/\.(mp4|webm|mov|mkv|avi|ogv)$/i));
+    const isAudio = incomingMime.startsWith('audio/') || Boolean(originalName.match(/\.(mp3|wav|ogg|oga|opus|m4a|aac|flac|weba)$/i));
+    const mediaType: MediaType = isVideo ? 'video' : isAudio ? 'audio' : 'image';
+    const fileUrl = getPublicFileUrl(req, storedName);
+
+    const incomingUserFolder = sanitizeFolderName(userName || (userEmail ? userEmail.split('@')[0] : 'General'), 'General');
+    const folder = sanitizeFolderName(req.body.folder, incomingUserFolder);
+
+    const title = typeof req.body.title === 'string' && req.body.title.trim() ? req.body.title.trim() : originalName;
+    const caption = typeof req.body.caption === 'string' ? req.body.caption.trim() : '';
+    const fullText = `${title} ${caption}`;
+    const itemHashtags = (fullText.match(/#[a-zA-Z0-9_\u0900-\u097F]+/g) || []).map((t: string) => t.replace('#', '').trim());
+    const itemMentions = (fullText.match(/@[a-zA-Z0-9_.]+/g) || []).map((m: string) => m.replace('@', '').trim());
+
+    let parsedTags: string[] = [];
+    if (typeof req.body.tags === 'string') {
+      parsedTags = req.body.tags.split(',').map((t: string) => t.trim().toLowerCase()).filter(Boolean);
+    } else if (Array.isArray(req.body.tags)) {
+      parsedTags = req.body.tags.map((t: any) => String(t).trim().toLowerCase()).filter(Boolean);
+    }
+    const itemTags = Array.from(new Set([...parsedTags, ...itemHashtags.map((h: string) => h.toLowerCase())]));
+
+    const specificMeta = req.body.metadata && typeof req.body.metadata === 'object'
+      ? (req.body.metadata[originalName] || req.body.metadata['0'] || req.body.metadata)
+      : {};
+    let duration = specificMeta?.duration ? Number(specificMeta.duration) : (req.body.duration ? parseFloat(req.body.duration) : undefined);
+    let width = specificMeta?.width ? Number(specificMeta.width) : (req.body.width ? parseInt(req.body.width, 10) : undefined);
+    let height = specificMeta?.height ? Number(specificMeta.height) : (req.body.height ? parseInt(req.body.height, 10) : undefined);
+    let sourceShortSide = width && height ? Math.min(width, height) : undefined;
+    if (isVideo && (!width || !height || !duration)) {
+      const probed = await extractVideoMetadata(assembled.blob);
+      width = width || probed.width;
+      height = height || probed.height;
+      duration = duration || probed.duration;
+      sourceShortSide = sourceShortSide || probed.sourceShortSide;
+    }
+
+    const rawPoster = specificMeta?.posterUrl || req.body.posterUrl;
+    let posterUrl: string | undefined;
+    if (typeof rawPoster === 'string' && rawPoster.trim()) {
+      const checkedPoster = validateSafeAssetUrl(rawPoster.trim());
+      if (!checkedPoster.ok) {
+        return res.status(400).json({ success: false, error: `Invalid posterUrl: ${checkedPoster.error}` });
+      }
+      posterUrl = checkedPoster.url;
+    }
+
+    let musicObj: any = req.body.music || undefined;
+    if (!musicObj && (req.body.soundtrackTitle || req.body.audioUrl)) {
+      musicObj = {
+        title: req.body.soundtrackTitle || 'Original Sound',
+        artist: userName || 'Creator',
+        url: req.body.audioUrl || undefined
+      };
+    }
+    if (musicObj?.url) {
+      const checkedAudio = validateSafeAssetUrl(musicObj.url);
+      if (!checkedAudio.ok) {
+        return res.status(400).json({ success: false, error: `Invalid audioUrl: ${checkedAudio.error}` });
+      }
+      musicObj = { ...musicObj, url: checkedAudio.url };
+    }
+
+    const created = db.addMediaFile({
+      userId,
+      userEmail,
+      userName,
+      userAvatar,
+      originalName,
+      storedName,
+      mediaType,
+      mimeType: incomingMime || (isAudio ? 'audio/mpeg' : isVideo ? 'video/mp4' : 'image/jpeg'),
+      fileSize: assembled.size,
+      fileUrl,
+      title,
+      caption,
+      visibility: requestedVisibility,
+      hashtags: itemHashtags,
+      mentions: itemMentions,
+      music: musicObj,
+      soundtrackTitle: musicObj?.title,
+      audioUrl: musicObj?.url,
+      duration,
+      width,
+      height,
+      sourceShortSide,
+      qualityFiles: isVideo ? {} : undefined,
+      qualityStatus: isVideo ? 'pending' : undefined,
+      posterUrl,
+      tags: itemTags.length > 0 ? itemTags : [mediaType, 'upload'],
+      folder,
+      isOriginal:
+        isVideo &&
+        req.body.isOriginal !== 'false' &&
+        req.body.isOriginal !== false &&
+        req.body.isRepost !== 'true' &&
+        req.body.isRepost !== true &&
+        !req.body.repostedFromId,
+      isRepost: req.body.isRepost === 'true' || req.body.isRepost === true,
+      repostedFromId: req.body.repostedFromId ? String(req.body.repostedFromId) : undefined
+    });
+
+    let serverAutoScheduled = false;
+    if (isVideo && typeof (req as any)._scheduleAutoQuality === 'function') {
+      serverAutoScheduled = Boolean((req as any)._scheduleAutoQuality(created.id));
+    }
+
+    const enrichedBase = enrichMediaItem(created, req);
+    const enriched = serverAutoScheduled ? { ...enrichedBase, serverAutoQuality: true } : enrichedBase;
+    return res.status(201).json({
+      success: true,
+      message: 'Successfully uploaded 1 file(s)',
+      count: 1,
+      data: enriched,
+      files: [enriched],
+      media: [enriched],
+      url: enriched?.fileUrl,
+      fileUrl: enriched?.fileUrl,
+      posterUrl: enriched?.posterUrl
+    });
+  } catch (err: any) {
+    console.error('Chunked upload complete error:', err);
+    const status = Number(err?.statusCode) || 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Internal server error during chunked upload'
     });
   }
 });
@@ -715,6 +903,24 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
         success: false,
         error: 'Access denied: Private media item'
       });
+    }
+
+    if (
+      item.mediaType === 'video' &&
+      item.storedName &&
+      !item.storedName.startsWith('external_') &&
+      typeof (req as any)._scheduleAutoQuality === 'function'
+    ) {
+      const eligible = item.width && item.height
+        ? REAL_QUALITY_LEVELS.filter((q) => {
+            const size = parseInt(q, 10);
+            return Math.min(item.width!, item.height!) >= size;
+          })
+        : [...REAL_QUALITY_LEVELS];
+      const missingAny = eligible.some((q) => !item.qualityFiles?.[q] || !item.hlsFiles?.[q]?.playlist);
+      if (missingAny || item.qualityStatus === 'pending' || !item.qualityStatus) {
+        (req as any)._scheduleAutoQuality(item.id);
+      }
     }
 
     return res.json({
